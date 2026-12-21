@@ -41,7 +41,7 @@ from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-VERSION = "1.3.4"
+VERSION = "1.4.0"
 
 # 米家 SD 卡文件名：<当天小时>H? 实际为 <分钟内分钟>M<秒>S_<unix 起始时间戳>.mp4
 NAME_RE = re.compile(r"^(\d{1,3})M(\d{1,2})S_(\d{9,11})\.mp4$", re.I)
@@ -555,8 +555,21 @@ class Index:
 # 转码 / 缓存
 # --------------------------------------------------------------------------
 
+ENCODER_MODES = ("auto", "cpu", "vaapi", "qsv", "nvenc")
+ENCODER_LABELS = {
+    "auto": "自动（优先核显 / 独显）",
+    "cpu": "CPU（libx264）",
+    "vaapi": "核显 / 显卡（VAAPI）",
+    "qsv": "Intel 核显（QSV）",
+    "nvenc": "NVIDIA 独显（NVENC）",
+}
+# auto 模式的硬件优先级：有 NVIDIA 独显优先用 NVENC，其次 Intel QSV，最后通用 VAAPI
+ENCODER_HW_ORDER = ("nvenc", "qsv", "vaapi")
+
+
 class Encoder:
-    def __init__(self, cache_dir: Path, height=720, fps=15, crf=26, max_gb=20.0):
+    def __init__(self, cache_dir: Path, height=720, fps=15, crf=26, max_gb=20.0,
+                 mode="auto"):
         self.cache_dir = cache_dir
         self.vdir = cache_dir / "v"
         self.tdir = cache_dir / "thumb"
@@ -568,7 +581,166 @@ class Encoder:
         self.max_bytes = int(max_gb * 1024 ** 3)
         self._jobs: dict[str, threading.Thread] = {}
         self._lock = threading.Lock()
+        self._state_lock = threading.Lock()
         self._sem = threading.Semaphore(max(1, min(3, (os.cpu_count() or 2) // 2)))
+
+        self.mode = self._normalize_mode(mode)
+        self.device = self._pick_render_device()
+        self.availability: dict[str, tuple[bool, str]] = {
+            "auto": (True, ""),
+            "cpu": (True, ""),
+        }
+        for m in ENCODER_HW_ORDER:
+            self.availability[m] = self._probe_mode(m)
+        self.active, self.fallback_reason = self._resolve()
+
+    # -- 转码方式 ---------------------------------------------------------
+    @staticmethod
+    def _normalize_mode(raw) -> str:
+        m = str(raw or "").strip().lower()
+        return m if m in ENCODER_MODES else "auto"
+
+    def _pick_render_device(self) -> str:
+        env = os.environ.get("CAM_RENDER_DEVICE", "").strip()
+        if env:
+            return env
+        if os.name == "nt":
+            return ""
+        dri = Path("/dev/dri")
+        if dri.is_dir():
+            try:
+                renders = sorted(dri.glob("renderD*"))
+                if renders:
+                    return str(renders[0])
+                cards = sorted(dri.glob("card*"))
+                if cards:
+                    return str(cards[0])
+            except OSError:
+                pass
+        return "/dev/dri/renderD128"
+
+    def _device_available(self, mode: str) -> tuple[bool, str]:
+        if mode == "vaapi":
+            if os.name == "nt":
+                return False, "Windows 不支持 VAAPI"
+            if not self.device or not Path(self.device).exists():
+                return False, f"未检测到核显设备 {self.device}（容器需映射 /dev/dri）"
+            return True, ""
+        if mode == "qsv":
+            if os.name != "nt":
+                if not self.device or not Path(self.device).exists():
+                    return False, f"未检测到核显设备 {self.device}（容器需映射 /dev/dri）"
+            return True, ""
+        if mode == "nvenc":
+            if os.name != "nt" and not (
+                Path("/dev/nvidia0").exists() or Path("/dev/nvidiactl").exists()
+            ):
+                return False, "未检测到 NVIDIA 设备（容器需映射 /dev/nvidia0 与 /dev/nvidiactl）"
+            return True, ""
+        return True, ""
+
+    def _probe_mode(self, mode: str) -> tuple[bool, str]:
+        if mode == "cpu":
+            return True, ""
+        if not FFMPEG:
+            return False, "未找到 ffmpeg"
+        ok, reason = self._device_available(mode)
+        if not ok:
+            return False, reason
+        cmd = self.ffmpeg_head(mode)
+        cmd += [
+            "-f", "lavfi", "-i",
+            f"color=c=black:s=320x180:r={min(max(1, self.fps), 15)}:d=0.4",
+            "-map", "0:v:0",
+        ]
+        cmd += self.encode_args(mode, test_height=180)
+        cmd += ["-an", "-f", "null", "-"]
+        try:
+            r = subprocess.run(
+                cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                creationflags=CREATE_NO_WINDOW, timeout=12,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            return False, f"编码测试失败：{type(exc).__name__}"
+        if r.returncode == 0:
+            return True, ""
+        return False, "编码测试未通过，缺少驱动或设备未映射"
+
+    def _resolve(self) -> tuple[str, str]:
+        if self.mode == "cpu":
+            return "cpu", ""
+        if self.mode == "auto":
+            for m in ENCODER_HW_ORDER:
+                if self.availability.get(m, (False, ""))[0]:
+                    return m, ""
+            return "cpu", ""
+        ok, detail = self.availability.get(self.mode, (False, ""))
+        if ok:
+            return self.mode, ""
+        return "cpu", (
+            f"{ENCODER_LABELS.get(self.mode, self.mode)}不可用"
+            f"（{detail or '未检测到可用硬件'}），已回退到 CPU"
+        )
+
+    def describe(self) -> str:
+        active = ENCODER_LABELS.get(self.active, self.active)
+        if self.mode == "auto":
+            return f"自动 → {active}"
+        if self.active == self.mode:
+            return active
+        return f"{ENCODER_LABELS.get(self.mode, self.mode)}（不可用，实际使用 {active}）"
+
+    def set_mode(self, mode) -> dict:
+        m = str(mode or "").strip().lower()
+        if m not in ENCODER_MODES:
+            raise ValueError("不支持的转码方式")
+        if m in ENCODER_HW_ORDER:
+            self.availability[m] = self._probe_mode(m)
+        with self._state_lock:
+            self.mode = m
+            self.active, self.fallback_reason = self._resolve()
+            cfg = load_config(self.cache_dir)
+            cfg["encoder"] = m
+            save_config(self.cache_dir, cfg)
+        return self.info()
+
+    def info(self) -> dict:
+        with self._state_lock:
+            mode = self.mode
+            active = self.active
+            reason = self.fallback_reason
+        options = []
+        for key in ("auto", "cpu", "vaapi", "qsv", "nvenc"):
+            if key == "auto":
+                avail = True
+                detail = f"当前实际使用：{ENCODER_LABELS.get(active, active)}"
+            else:
+                avail, detail = self.availability.get(key, (False, ""))
+            options.append({
+                "value": key,
+                "label": ENCODER_LABELS[key],
+                "available": bool(avail),
+                "detail": detail,
+            })
+        device = ""
+        if active in ("vaapi", "qsv"):
+            device = self.device
+        elif active == "nvenc":
+            device = "NVIDIA GPU"
+        return {
+            "height": self.height,
+            "fps": self.fps,
+            "crf": self.crf,
+            "ffmpeg": bool(FFMPEG),
+            "mode": mode,
+            "active": active,
+            "activeLabel": ENCODER_LABELS.get(active, active),
+            "hardware": active != "cpu",
+            "fallback": bool(reason),
+            "fallbackReason": reason,
+            "device": device,
+            "options": options,
+        }
 
     # -- 路径 -------------------------------------------------------------
     def video_path(self, sid: str) -> Path:
@@ -586,21 +758,57 @@ class Encoder:
             return False
 
     # -- 命令 -------------------------------------------------------------
-    def _cmd(self, src: str, ss: float | None, dur: float | None) -> list[str]:
+    def ffmpeg_head(self, mode: str | None = None) -> list[str]:
+        m = mode or self.active
         cmd = [FFMPEG or "ffmpeg", "-hide_banner", "-v", "error", "-nostdin"]
+        if m == "vaapi":
+            cmd += ["-vaapi_device", self.device]
+        return cmd
+
+    def encode_args(self, mode: str | None = None, test_height: int | None = None) -> list[str]:
+        m = mode or self.active
+        h = self.height if test_height is None else test_height
+        crf = max(1, min(51, int(self.crf)))
+        scale = f"scale=-2:{h}:force_original_aspect_ratio=decrease"
+        gop = max(15, self.fps * 3)
+        if m == "vaapi":
+            return [
+                "-vf", scale + ",format=nv12,hwupload",
+                "-c:v", "h264_vaapi", "-qp", str(crf), "-g", str(gop),
+                "-fps_mode", "cfr", "-r", str(self.fps),
+            ]
+        if m == "qsv":
+            return [
+                "-vf", scale + ",format=nv12",
+                "-c:v", "h264_qsv", "-preset", "veryfast",
+                "-global_quality", str(crf), "-g", str(gop),
+                "-fps_mode", "cfr", "-r", str(self.fps),
+            ]
+        if m == "nvenc":
+            return [
+                "-vf", scale,
+                "-c:v", "h264_nvenc", "-preset", "p4",
+                "-cq", str(crf), "-b:v", "0", "-pix_fmt", "yuv420p",
+                "-g", str(gop), "-fps_mode", "cfr", "-r", str(self.fps),
+            ]
+        return [
+            "-vf", scale,
+            "-c:v", "libx264", "-preset", "veryfast", "-crf", str(crf),
+            "-pix_fmt", "yuv420p", "-g", str(gop),
+            "-fps_mode", "cfr", "-r", str(self.fps),
+        ]
+
+    def _cmd(self, src: str, ss: float | None, dur: float | None) -> list[str]:
+        mode = self.active
+        cmd = self.ffmpeg_head(mode)
         if ss and ss > 0:
             cmd += ["-ss", f"{ss:.3f}"]
         cmd += ["-i", src]
         if dur and dur > 0:
             cmd += ["-t", f"{dur:.3f}"]
-        cmd += [
-            "-map", "0:v:0", "-map", "0:a:0?",
-            "-vf", f"scale=-2:{self.height}:force_original_aspect_ratio=decrease",
-            "-c:v", "libx264", "-preset", "veryfast", "-crf", str(self.crf),
-            "-pix_fmt", "yuv420p", "-g", str(max(15, self.fps * 3)),
-            "-fps_mode", "cfr", "-r", str(self.fps),
-            "-c:a", "aac", "-b:a", "64k", "-ac", "1", "-ar", "16000",
-        ]
+        cmd += ["-map", "0:v:0", "-map", "0:a:0?"]
+        cmd += self.encode_args(mode)
+        cmd += ["-c:a", "aac", "-b:a", "64k", "-ac", "1", "-ar", "16000"]
         return cmd
 
     def stream(self, src: str, ss: float | None, dur: float | None) -> subprocess.Popen:
@@ -727,9 +935,10 @@ class App:
     扫描在网络盘上要几十秒，放到后台线程跑，前端轮询 /api/scan。
     """
 
-    def __init__(self, cache_dir: Path, height, fps, crf, max_gb, root: Path | None = None):
+    def __init__(self, cache_dir: Path, height, fps, crf, max_gb,
+                 root: Path | None = None, encoder_mode="auto"):
         self.cache_dir = cache_dir
-        self.encoder = Encoder(cache_dir, height, fps, crf, max_gb)
+        self.encoder = Encoder(cache_dir, height, fps, crf, max_gb, encoder_mode)
         self.index: Index | None = None
         self.root: Path | None = None
         self.started = time.time()
@@ -880,6 +1089,8 @@ class Handler(BaseHTTPRequestHandler):
             u = urllib.parse.urlparse(self.path)
             path = urllib.parse.unquote(u.path)
             q = {k: v[0] for k, v in urllib.parse.parse_qs(u.query).items()}
+            if path == "/api/encoder":
+                return self._api_set_encoder()
             if path == "/api/upload":
                 return self._api_upload(q)
             if path == "/api/upload/finish":
@@ -1065,10 +1276,29 @@ class Handler(BaseHTTPRequestHandler):
             },
             "recent": st["recent"],
             "cache": enc.cache_stats(),
-            "encoder": {"height": enc.height, "fps": enc.fps, "crf": enc.crf,
-                        "ffmpeg": bool(FFMPEG)},
+            "encoder": enc.info(),
             "now": int(time.time()),
         })
+
+    def _api_set_encoder(self):
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            length = 0
+        if length <= 0 or length > 16384:
+            return self._err(400, "缺少请求体")
+        raw = self.rfile.read(length)
+        try:
+            data = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            return self._err(400, "JSON 格式不正确")
+        if not isinstance(data, dict) or not isinstance(data.get("mode"), str):
+            return self._err(400, "缺少 mode 参数")
+        try:
+            info = self.app.encoder.set_mode(data["mode"])
+        except ValueError as exc:
+            return self._err(400, str(exc))
+        self._json({"ok": True, "encoder": info})
 
     def _api_scan(self, q):
         self._json(self.app.status())
@@ -1268,15 +1498,18 @@ class Handler(BaseHTTPRequestHandler):
             lines.append("file '" + s.path.replace("'", r"'\''") + "'")
         listfile.write_text("\n".join(lines) + "\n", "utf-8")
 
-        cmd = [FFMPEG, "-hide_banner", "-v", "error", "-nostdin",
-               "-f", "concat", "-safe", "0", "-i", str(listfile),
-               "-map", "0:v:0", "-map", "0:a:0?",
-               "-vf", f"scale=-2:{enc.height}:force_original_aspect_ratio=decrease",
-               "-c:v", "libx264", "-preset", "veryfast", "-crf", str(enc.crf),
-               "-pix_fmt", "yuv420p", "-fps_mode", "cfr", "-r", str(enc.fps),
-               "-c:a", "aac", "-b:a", "96k",
-               "-movflags", "frag_keyframe+empty_moov+default_base_moof",
-               "-f", "mp4", "pipe:1"]
+        mode = enc.active
+        cmd = enc.ffmpeg_head(mode)
+        cmd += [
+            "-f", "concat", "-safe", "0", "-i", str(listfile),
+            "-map", "0:v:0", "-map", "0:a:0?",
+        ]
+        cmd += enc.encode_args(mode)
+        cmd += [
+            "-c:a", "aac", "-b:a", "96k",
+            "-movflags", "frag_keyframe+empty_moov+default_base_moof",
+            "-f", "mp4", "pipe:1",
+        ]
         proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                                 creationflags=CREATE_NO_WINDOW)
 
@@ -1329,7 +1562,11 @@ def build_parser():
                    help="缓存上限，超出按最久未用淘汰；0 表示不缓存")
     p.add_argument("--height", type=int, default=720, help="转码输出高度")
     p.add_argument("--fps", type=int, default=15, help="转码输出帧率")
-    p.add_argument("--crf", type=int, default=26, help="x264 质量，越小越清晰")
+    p.add_argument("--crf", type=int, default=26, help="转码质量，越小越清晰")
+    p.add_argument("--encoder", choices=ENCODER_MODES, default=None,
+                   help="视频编码方式：auto 自动优先核显/独显、cpu 纯 CPU、"
+                        "vaapi 核显/显卡、qsv Intel 核显、nvenc NVIDIA 独显；"
+                        "也可用环境变量 CAM_ENCODER 指定")
     p.add_argument("--no-browser", action="store_true", help="不自动打开浏览器")
     p.add_argument("--version", action="version", version=f"%(prog)s {VERSION}")
     return p
@@ -1355,7 +1592,13 @@ def main(argv=None) -> int:
 
     print(f"[*] 缓存目录 : {cache_dir}")
 
-    app = App(cache_dir, args.height, args.fps, args.crf, args.cache_max_gb)
+    saved_encoder = load_config(cache_dir).get("encoder")
+    encoder_mode = args.encoder or os.environ.get("CAM_ENCODER") or saved_encoder or "auto"
+    app = App(cache_dir, args.height, args.fps, args.crf, args.cache_max_gb,
+              encoder_mode=encoder_mode)
+    print(f"[*] 转码方式 : {app.encoder.describe()}")
+    if app.encoder.fallback_reason:
+        print(f"[!] {app.encoder.fallback_reason}", file=sys.stderr)
 
     # 初始目录：命令行 --root 优先，其次上次打开过的
     candidates: list[Path] = []

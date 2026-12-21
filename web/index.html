@@ -81,6 +81,27 @@ try {
           <span>定位</span>
           <input id="jumpTime" type="text" placeholder="16:20" autocomplete="off" spellcheck="false">
         </label>
+        <div class="enc-wrap">
+          <button class="enc-btn" id="btnEncoder" type="button" title="选择视频转码方式"
+                  aria-haspopup="menu" aria-expanded="false" aria-controls="encoderPop">
+            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor"
+                 stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <rect x="7" y="7" width="10" height="10" rx="2"/>
+              <path d="M9 3v3M15 3v3M9 18v3M15 18v3M3 9h3M3 15h3M18 9h3M18 15h3"/>
+            </svg>
+            <span class="enc-btn-text" id="encoderBtnText">自动</span>
+            <span class="enc-caret" aria-hidden="true">▾</span>
+          </button>
+          <div class="enc-pop" id="encoderPop" role="menu" aria-label="视频转码方式" hidden>
+            <div class="enc-pop-head">
+              <div class="enc-pop-title">视频转码</div>
+              <div class="enc-status" id="encoderStatus">读取中…</div>
+            </div>
+            <div class="enc-options" id="encoderOptions"></div>
+            <div class="enc-warn" id="encoderWarn" hidden></div>
+            <p class="enc-note">选择会立即保存，新播放的片段和导出视频使用该方式；选择硬件但不可用时会自动回退到 CPU。</p>
+          </div>
+        </div>
         <div class="theme-wrap">
           <button class="icon-btn" id="btnTheme" title="配色">
             <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor"

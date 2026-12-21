@@ -12,9 +12,12 @@
 #   /cache   转码缓存，放应用数据目录（var），升级不丢
 services:
   xiaomi-cam-viewer:
-    image: ghcr.io/szjmhxd/xiaomi-camera-viewer:1.3.2
+    image: ghcr.io/szjmhxd/xiaomi-camera-viewer:1.4.0
     container_name: xiaomi-cam-viewer
     restart: unless-stopped
+    # 透传核显设备，供 VAAPI / QSV 硬件转码使用；NAS 没有 /dev/dri 时删掉这一段
+    devices:
+      - /dev/dri:/dev/dri
     ports:
       - "18765:8765"
     volumes:
@@ -24,3 +27,4 @@ services:
     environment:
       TZ: Asia/Shanghai
       CAM_CACHE_MAX_GB: "15"
+      CAM_ENCODER: "auto"

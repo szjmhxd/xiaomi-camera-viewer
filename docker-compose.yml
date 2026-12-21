@@ -25,7 +25,15 @@ services:
       TZ: Asia/Shanghai
       # 缓存上限（GB），超出按最久未用淘汰；设 0 表示不落盘缓存
       CAM_CACHE_MAX_GB: "20"
-      # 转码参数：高度 / 帧率 / x264 质量（越小越清晰也越吃 CPU）
+      # 转码参数：高度 / 帧率 / 质量（越小越清晰）
       CAM_HEIGHT: "720"
       CAM_FPS: "15"
       CAM_CRF: "26"
+      # 默认转码方式：auto 自动优先硬件、cpu、vaapi、qsv、nvenc
+      CAM_ENCODER: "auto"
+    # 启用 Intel 核显硬件转码（VAAPI / QSV）时取消下面两行注释；
+    # 宿主机必须有 /dev/dri，否则容器会因找不到设备而启动失败。
+    # devices:
+    #   - /dev/dri:/dev/dri
+    # NVIDIA 独显（NVENC）还需要安装 nvidia-container-toolkit，并映射
+    # /dev/nvidia0、/dev/nvidiactl、/dev/nvidia-uvm（或直接 runtime: nvidia）。

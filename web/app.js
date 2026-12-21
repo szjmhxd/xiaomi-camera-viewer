@@ -38,6 +38,10 @@
     fsUploadState: $("#fsUploadState"), fsNet: $("#fsNet"),
     // 配色
     themeBtn: $("#btnTheme"), themePop: $("#themePop"), themeGrid: $("#themeGrid"),
+    // 转码方式
+    encBtn: $("#btnEncoder"), encBtnText: $("#encoderBtnText"),
+    encPop: $("#encoderPop"), encStatus: $("#encoderStatus"),
+    encOptions: $("#encoderOptions"), encWarn: $("#encoderWarn"),
     // 手机端信息面板
     miDate: $("#miDate"), miFacts: $("#miFacts"),
   };
@@ -152,6 +156,7 @@
     el.folderName.title = (S.cfg && S.cfg.root) || "";
     el.folder.classList.toggle("empty", !name);
     S.folder = name;
+    renderEncoder();
   }
 
   /* --------------------------- 扫描与轮询 --------------------------- */
@@ -588,7 +593,9 @@
     } else if (S.mode === "file") {
       el.badge.innerHTML = `<span class="dot"></span>本地缓存 · 秒开`;
     } else {
-      el.badge.innerHTML = `<span class="dot trans"></span>实时转码 720p`;
+      const enc = S.cfg && S.cfg.encoder;
+      const accel = enc ? ` · ${encShort(enc.active)}` : "";
+      el.badge.innerHTML = `<span class="dot trans"></span>实时转码 720p${esc(accel)}`;
     }
   }
 
@@ -972,6 +979,136 @@
     });
   }
 
+  /* ----------------------------- 转码方式 --------------------------- */
+  const ENC_SHORT = {
+    cpu: "CPU",
+    vaapi: "核显 VAAPI",
+    qsv: "核显 QSV",
+    nvenc: "独显 NVENC",
+  };
+  const ENC_DESC = {
+    vaapi: "核显 / 显卡通用硬件编码",
+    qsv: "Intel 核显快速同步编码",
+    nvenc: "NVIDIA 独显硬件编码",
+  };
+
+  function encShort(mode) {
+    return ENC_SHORT[mode] || mode || "CPU";
+  }
+
+  function encDetail(opt) {
+    const detail = String(opt.detail || "");
+    if (opt.value === "auto") {
+      return S.cfg.encoder.fallback
+        ? "当前硬件不可用，已回退到 CPU"
+        : `当前实际使用：${S.cfg.encoder.activeLabel}`;
+    }
+    if (!opt.available) {
+      if (/未检测到|不支持|未找到/.test(detail)) return `不可用：${detail}`;
+      return "不可用：编码测试未通过";
+    }
+    if (opt.value === "cpu") return "兼容性最好，占用 CPU";
+    return ENC_DESC[opt.value] || "可用";
+  }
+
+  function renderEncoder() {
+    const enc = S.cfg && S.cfg.encoder;
+    if (!enc || !el.encBtn) return;
+    const modeLabel = (enc.options || []).find((o) => o.value === enc.mode)?.label || enc.mode;
+    const btnText = enc.mode === "auto"
+      ? `自动 · ${encShort(enc.active)}`
+      : (enc.active === enc.mode ? encShort(enc.active) : `${encShort(enc.active)} · 回退`);
+    el.encBtnText.textContent = btnText;
+    const tip = `视频转码：${modeLabel} → 实际使用 ${enc.activeLabel}`
+      + (enc.fallbackReason ? `（${enc.fallbackReason}）` : "");
+    el.encBtn.title = tip;
+    el.encBtn.setAttribute("aria-label", tip);
+    el.encStatus.textContent = enc.fallback
+      ? `当前实际：${enc.activeLabel}`
+      : (enc.mode === "auto" ? `当前实际：${enc.activeLabel}` : `已启用：${enc.activeLabel}`);
+    el.encStatus.classList.toggle("warn", !!enc.fallback);
+
+    const opts = Array.isArray(enc.options) ? enc.options : [];
+    el.encOptions.innerHTML = opts.map((o) => {
+      const checked = o.value === enc.mode;
+      const dis = !o.available;
+      return `
+        <button class="enc-option${checked ? " on" : ""}" type="button"
+                role="menuitemradio" aria-checked="${checked}" data-mode="${esc(o.value)}"
+                ${dis ? "disabled" : ""} title="${esc(o.detail || "")}">
+          <span class="enc-check" aria-hidden="true">✓</span>
+          <span class="enc-opt-txt">
+            <b>${esc(o.label)}</b>
+            <small>${esc(encDetail(o))}</small>
+          </span>
+        </button>`;
+    }).join("");
+    if (el.encWarn) {
+      el.encWarn.hidden = !enc.fallback;
+      el.encWarn.textContent = enc.fallback ? enc.fallbackReason : "";
+    }
+  }
+
+  function closeEncoderPop() {
+    el.encPop.hidden = true;
+    el.encBtn.setAttribute("aria-expanded", "false");
+  }
+
+  async function setEncoderMode(mode) {
+    const enc = S.cfg && S.cfg.encoder;
+    if (!enc) return;
+    if (mode === enc.mode) return closeEncoderPop();
+    const opt = (enc.options || []).find((o) => o.value === mode);
+    if (opt && !opt.available) return;
+    el.encOptions.querySelectorAll(".enc-option").forEach((b) => { b.disabled = true; });
+    el.encPop.classList.add("busy");
+    try {
+      const res = await api("/api/encoder", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ mode }),
+      });
+      S.cfg.encoder = res.encoder;
+      renderEncoder();
+      updateBadge();
+      closeEncoderPop();
+      const info = res.encoder;
+      if (info.fallbackReason) toast(`转码方式：${info.fallbackReason}`, 5000);
+      else if (info.mode === "auto") toast(`转码方式：自动 → ${info.activeLabel}`, 2600);
+      else toast(`转码方式：${info.activeLabel}`, 2600);
+    } catch (e) {
+      renderEncoder();
+      toast(`切换转码方式失败：${e.message}`, 4000);
+    } finally {
+      el.encPop.classList.remove("busy");
+    }
+  }
+
+  function bindEncoder() {
+    if (!el.encBtn || !el.encPop) return;
+    el.encBtn.onclick = (e) => {
+      e.stopPropagation();
+      const open = el.encPop.hidden;
+      el.themePop.hidden = true;
+      el.encPop.hidden = !open;
+      el.encBtn.setAttribute("aria-expanded", String(open));
+      if (open) renderEncoder();
+    };
+    el.encOptions.onclick = (e) => {
+      const b = e.target.closest(".enc-option");
+      if (!b || b.disabled) return;
+      setEncoderMode(b.dataset.mode);
+    };
+    document.addEventListener("click", (e) => {
+      if (el.encPop.hidden) return;
+      if (e.target instanceof Element && e.target.closest(".enc-wrap")) return;
+      closeEncoderPop();
+    });
+    document.addEventListener("keydown", (e) => {
+      if (e.key === "Escape" && !el.encPop.hidden) closeEncoderPop();
+    });
+  }
+
   /* ------------------------------- 配色 ----------------------------- */
   const THEMES = [
     { id: "amber",  name: "琥珀", dot: "#ff6900" },
@@ -1008,6 +1145,7 @@
     };
     el.themeBtn.onclick = (e) => {
       e.stopPropagation();
+      if (el.encPop) closeEncoderPop();
       el.themePop.hidden = !el.themePop.hidden;
     };
     document.addEventListener("click", (e) => {
@@ -1239,6 +1377,7 @@
   /* ------------------------------- 启动 ----------------------------- */
   renderScale();
   bindTheme();
+  bindEncoder();
   bindVideo();
   bindControls();
   bindFilter();
@@ -1252,6 +1391,6 @@
   // 调试出口：控制台可查状态、可跳转，也方便自动化验证
   window.__cam = {
     S, seekTo, startSeg, currentAbs, selectDay, applyTheme,
-    openFolderPicker, fsGoto, applyFilter, pollScan,
+    openFolderPicker, fsGoto, applyFilter, pollScan, setEncoderMode,
   };
 })();

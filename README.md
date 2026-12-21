@@ -31,7 +31,7 @@ python server.py
 python server.py --root "D:/xiaomi_camera_videos"
 ```
 
-只依赖 Python 3.9+ 和系统里的 ffmpeg，没有 pip 依赖。不想装 Python 也行，两个免安装选择：Windows 用 [Release](https://github.com/szjmhxd/xiaomi-camera-viewer/releases) 里的单文件 `XiaomiCamViewer-1.3.4-win-x64.exe`（把 `ffmpeg.exe`/`ffprobe.exe` 放同目录或加进 PATH），NAS 用 Docker 镜像 `docker compose up -d`，见 [Docker 部署](#docker-部署)。
+只依赖 Python 3.9+ 和系统里的 ffmpeg，没有 pip 依赖。不想装 Python 也行，两个免安装选择：Windows 用 [Release](https://github.com/szjmhxd/xiaomi-camera-viewer/releases) 里的单文件 `XiaomiCamViewer-1.4.0-win-x64.exe`（把 `ffmpeg.exe`/`ffprobe.exe` 放同目录或加进 PATH），NAS 用 Docker 镜像 `docker compose up -d`，见 [Docker 部署](#docker-部署)。
 
 ---
 
@@ -106,14 +106,15 @@ docker compose up -d
 | `CAM_PORT` | `8765` | 容器内监听端口，改这里要同步改 compose 的端口映射 |
 | `CAM_CACHE_MAX_GB` | `20` | 缓存上限，NAS 上建议 10–20 |
 | `CAM_HEIGHT` / `CAM_FPS` / `CAM_CRF` | `720` / `15` / `26` | 转码参数，CPU 弱的 NAS 可以降到 480p |
+| `CAM_ENCODER` | `auto` | 默认转码方式：`auto`、`cpu`、`vaapi`、`qsv`、`nvenc`，详见[硬件加速转码](#硬件加速转码) |
 
 镜像由 GitHub Actions 构建（amd64 + arm64），推 tag 或改主分支都会触发。**首次构建完成后，需要到 GitHub 仓库的 Packages 页面把镜像可见性改成 public**，否则 NAS 拉取会返回 401。不想用现成镜像就本地构建：
 
 ```bash
-docker build -t xiaomi-camera-viewer:1.3.4 .
+docker build -t xiaomi-camera-viewer:1.4.0 .
 ```
 
-然后把 compose 里的 `image:` 换成 `xiaomi-camera-viewer:1.3.4`，或改成 `build: .`。
+然后把 compose 里的 `image:` 换成 `xiaomi-camera-viewer:1.4.0`，或改成 `build: .`。
 
 ### 国内拉取镜像（ghcr.io 被重置）
 
@@ -133,18 +134,18 @@ curl -sI https://ghcr.m.daocloud.io/v2/ | head -1
 
 ```bash
 # 1) 拉
-docker pull ghcr.1ms.run/szjmhxd/xiaomi-camera-viewer:1.3.4
-#    或 docker pull ghcr.nju.edu.cn/szjmhxd/xiaomi-camera-viewer:1.3.4
+docker pull ghcr.1ms.run/szjmhxd/xiaomi-camera-viewer:1.4.0
+#    或 docker pull ghcr.nju.edu.cn/szjmhxd/xiaomi-camera-viewer:1.4.0
 
 # 2) 打回原名（关键，否则 compose 认不到）
-docker tag ghcr.1ms.run/szjmhxd/xiaomi-camera-viewer:1.3.4 \
-           ghcr.io/szjmhxd/xiaomi-camera-viewer:1.3.4
+docker tag ghcr.1ms.run/szjmhxd/xiaomi-camera-viewer:1.4.0 \
+           ghcr.io/szjmhxd/xiaomi-camera-viewer:1.4.0
 
 # 3) 直接起，本地已有镜像就不会再去拉
 docker compose up -d
 ```
 
-飞牛应用同理：先把镜像拉好并打回原名，再启动应用。在飞牛 Docker 界面手动拉取时，地址直接填 `ghcr.1ms.run/szjmhxd/xiaomi-camera-viewer:1.3.4`，拉完在镜像列表里重命名即可。
+飞牛应用同理：先把镜像拉好并打回原名，再启动应用。在飞牛 Docker 界面手动拉取时，地址直接填 `ghcr.1ms.run/szjmhxd/xiaomi-camera-viewer:1.4.0`，拉完在镜像列表里重命名即可。
 
 一点提醒：网上常见的「`/etc/docker/daemon.json` 里配 `registry-mirrors` 做全局加速」，Docker 官方只保证对 `docker.io` 生效，对 `ghcr.io` 不一定管用。**别当主方案**，以前缀替换为准。
 
@@ -159,6 +160,7 @@ docker compose up -d
   2. **直接授权已有目录（推荐）**：录像已经在别的共享文件夹里不想搬，就在飞牛 → 应用 → 摄像头回放台 → 设置 → **授权目录**，勾选那个文件夹，然后重启应用。它会以只读方式挂进容器的 `/nas`，网页里的文件夹选择器直接就能选到。这是 fnOS 官方的目录授权机制，不复制、不占用额外空间。一次只勾一个文件夹；有多路录像目录就勾它们共同的父目录。
 - **端口 18765**：写在 manifest 的 `service_port` 里，飞牛会自动放行；容器内部仍然是 8765。
 - **缓存**写在应用数据目录，上限 15 GB，升级应用不会丢。卸载只删应用本体，录像和缓存保留。
+- **核显转码**：fpk 的 compose 默认把 `/dev/dri` 映射进容器，镜像内置 Intel VAAPI 驱动；装有 Intel 核显的机器（如 i3-8100T 的 UHD 630）升级到 1.4.0 后，顶栏「视频转码」里选「自动」即可用核显。NAS 没有 `/dev/dri` 时，删掉 `fnos/app/docker/docker-compose.yaml` 里的 `devices:` 两行即可，应用会回退到 CPU。
 
 挂载走的是 fnOS 官方的「授权目录」机制，录像原地不动：用户在应用设置里勾选文件夹后，平台把路径放进系统变量 `TRIM_DATA_ACCESSIBLE_PATHS`（冒号分隔），`cmd/sync_env` 取其中第一个真实存在的目录写进 compose 同目录 `.env` 的 `NAS_DIR=`，compose 再用 `${NAS_DIR:-默认共享目录}` 做变量替换。**compose 文件本身永远不被脚本改写**，只写 `.env`。写完 `.env` 后 `cmd/recreate` 立刻 `compose up -d --force-recreate` 让挂载生效——安装、升级、授权变更、应用启动（`cmd/main start`）四个时机都走这同一个入口，**全程不需要命令行**：装好 fpk、在设置里勾授权目录，容器就挂上（个别 fnOS 版本配置回调不触发的话，在应用中心重启一次应用即可）。平台没下发变量时（比如开机自启时机），用应用数据目录里持久化的 `nas_dir.list` 恢复上次值。实测 fnOS 把 compose 放在 `/vol1/@appcenter/<应用名>/docker/docker-compose.yaml`（不是 `/var/apps/...`），脚本两处都找。多个授权目录只挂第一个，其余的写进日志提醒勾父目录。
 
@@ -184,7 +186,7 @@ docker compose up -d
 ```bash
 cd fnos
 FNPACK=/path/to/fnpack ./build.sh
-# 产物：xiaomi-cam-viewer_1.3.4.fpk
+# 产物：xiaomi-cam-viewer_1.4.0.fpk
 ```
 
 `build.sh` 会从 manifest 读版本号、同步写进 compose 的 `image:` 行再打包，两处不会漂移。把生成的 `.fpk` 传到 NAS，应用中心 → 设置 → 手动安装应用即可。
@@ -193,6 +195,24 @@ fnpack 版本有个坑：**1.3.x 打包要求开发者证书**（从飞牛开发
 
 一条限制要提前说：**网页里的文件夹选择器只能看到挂进容器的目录**。默认是 `/videos`（应用共享目录），授权过的目录是 `/nas`。看不到的地方不是应用偷懒，是 fnOS 的权限模型——应用默认读不到任意 `/vol1/1000/...`，要读就得走「授权目录」这一步。授权是只读的，录像不会被改坏。
 
+
+## 硬件加速转码
+
+默认的 CPU 转码（libx264）兼容性最好，但 HEVC 源逐分钟实时转码很吃 CPU。网页顶栏的「视频转码」按钮可以选择硬件加速方式，选择会立刻保存到缓存目录的 `config.json`，新播放的片段和导出视频立即生效：
+
+| 选项 | 编码器 | 适用设备 | 备注 |
+| --- | --- | --- | --- |
+| 自动（优先核显 / 独显） | 自动探测 | 通用 | 按 NVENC → QSV → VAAPI 顺序选第一个可用的，都不可用就回退 CPU |
+| CPU（libx264） | `libx264` | 通用 | 兼容性最好；没有 GPU 时选这个 |
+| 核显 / 显卡（VAAPI） | `h264_vaapi` | Intel / AMD 核显或显卡 | Linux 容器需要映射 `/dev/dri`；Windows 不支持 |
+| Intel 核显（QSV） | `h264_qsv` | Intel 核显 | Linux 需要映射 `/dev/dri` 和 Intel 驱动；探测失败会自动回退 |
+| NVIDIA 独显（NVENC） | `h264_nvenc` | NVIDIA 独显 | Linux 需要 NVIDIA 容器运行时并映射 `/dev/nvidia*` |
+
+- 启动和切换时都会用一小段测试画面真实跑一遍对应编码器，**探测通过才标为可用**；不可用的选项会灰掉并显示原因。
+- 选了硬件方式但测试失败（比如设备没映射、驱动缺失）不会让播放报错，而是自动回退到 CPU，并在菜单里显示黄色回退提示。
+- 命令行用 `--encoder` 或环境变量 `CAM_ENCODER` 设置启动时的偏好；优先级为命令行 > 环境变量 > 网页上次保存 > `auto`。
+- Docker 部署时，Intel 核显需要在 compose 里加 `devices: ["/dev/dri:/dev/dri"]`（仓库根目录的 `docker-compose.yml` 已写好注释，取消即可）；NVIDIA 独显还需要安装 nvidia-container-toolkit 并映射 NVIDIA 设备。
+- 飞牛 fnOS 版本的 compose 已经默认加了 `/dev/dri` 映射，i3-8100T 这类带 UHD 630 核显的机器升级后打开页面，顶栏显示「自动 · 核显 VAAPI」或「自动 · 核显 QSV」即表示硬件转码已生效；画面左下角的「实时转码 720p · 核显 VAAPI」也会同步显示实际使用的编码器。
 
 ## 为什么需要服务端转码
 
@@ -287,7 +307,8 @@ macOS    ~/Library/Caches/XiaomiCamViewer
 | `--cache-max-gb` | `20` | 缓存上限，`0` 关闭缓存 |
 | `--height` | `720` | 转码输出高度，等比缩放 |
 | `--fps` | `15` | 转码输出帧率。源是可变帧率，统一到固定帧率才能保证时间戳准确 |
-| `--crf` | `26` | x264 质量，越小越清晰、体积越大 |
+| `--crf` | `26` | 转码质量，越小越清晰、体积越大 |
+| `--encoder` | `auto` | 转码方式：`auto` / `cpu` / `vaapi` / `qsv` / `nvenc`，也可用环境变量 `CAM_ENCODER` |
 | `--no-browser` | — | 不自动开浏览器 |
 
 ## 接口
@@ -296,7 +317,8 @@ macOS    ~/Library/Caches/XiaomiCamViewer
 
 | 路径 | 说明 |
 | --- | --- |
-| `GET /api/config` | 版本、目录、统计、缓存占用、局域网访问地址 |
+| `GET /api/config` | 版本、目录、统计、缓存占用、局域网访问地址、当前转码方式与可用编码器 |
+| `POST /api/encoder` | 切换转码方式，请求体 `{"mode":"auto|cpu|vaapi|qsv|nvenc"}`，返回最新编码器状态 |
 | `GET /api/scan` | 扫描进度（后台扫描时轮询这个） |
 | `GET /api/fs/drives` | 磁盘列表 |
 | `GET /api/fs/list?path=` | 列出子目录，标注哪些里面真的有 mp4 |

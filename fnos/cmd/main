@@ -22,14 +22,17 @@ case "${1:-}" in
                 exit 0
             fi
             log "recreate 失败，容器未能启动"
-            [ -n "${TRIM_TEMP_LOGFILE:-}" ] && {
-                printf '摄像头回放台启动失败：容器未能创建。\n'
-                printf '常见原因：Docker 服务未开启、镜像拉取失败（ghcr.io 被阻断）或磁盘空间不足。\n'
-                printf '详情见应用数据目录下的 recreate.log。\n'
-            } >>"${TRIM_TEMP_LOGFILE}" 2>/dev/null
+            {
+                printf '摄像头回放台启动失败（运行身份: %s）\n' "$(id -un 2>/dev/null || echo '?')"
+                printf '应用目录: %s\n数据目录: %s\n共享目录: %s\n镜像: %s\n' \
+                    "${APP_DIR}" "${PKGVAR}" "${SHARE_VIDEOS}" "${IMAGE}"
+                printf '\n--- recreate.log 最后 20 行 ---\n'
+                tail -n 20 "${PKGVAR}/recreate.log" 2>/dev/null || echo "（暂无 recreate.log）"
+            } >>"${TRIM_TEMP_LOGFILE:-/dev/null}" 2>/dev/null
             exit 1
         fi
         log "main start: 找不到 recreate，无法启动容器"
+        user_msg "应用文件不完整：找不到 cmd/recreate，请重新安装应用。"
         exit 1
         ;;
     stop)

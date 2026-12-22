@@ -23,7 +23,12 @@ fi
 # 2) docker 可用性
 if ! command -v docker >/dev/null 2>&1; then
     log "环境里没有 docker 命令，无法运行容器。请在飞牛「Docker」中确认服务已开启。"
-    [ -n "${TRIM_TEMP_LOGFILE:-}" ] && echo "未检测到 docker 命令，请确认飞牛 Docker 服务已开启。" >>"${TRIM_TEMP_LOGFILE}" 2>/dev/null
+    user_msg "未检测到 docker 命令，请确认飞牛 Docker 服务已开启。"
+    exit 1
+fi
+if ! docker info >/dev/null 2>&1; then
+    log "docker 守护进程不可用或当前用户无权访问 docker.sock（$(id -un 2>/dev/null || echo '?')）"
+    user_msg "无法连接 Docker 守护进程（权限不足或 Docker 服务未启动），请确认应用以 root 运行且 Docker 服务正常。"
     exit 1
 fi
 
@@ -96,7 +101,7 @@ ensure_image() {
 if ! ensure_image; then
     msg="摄像头回放台镜像拉取失败（${IMAGE}）。请检查 NAS 网络，或在 Docker 中手动拉取该镜像后重试启动。"
     log "${msg}"
-    [ -n "${TRIM_TEMP_LOGFILE:-}" ] && echo "${msg}" >>"${TRIM_TEMP_LOGFILE}" 2>/dev/null
+    user_msg "${msg}"
     exit 1
 fi
 
@@ -145,7 +150,12 @@ if docker "${args[@]}" >>"${LOG_FILE}" 2>&1; then
     exit 0
 fi
 rm -f "${CONTAINER_SIG_FILE}" 2>/dev/null || true
-msg="摄像头回放台容器启动失败，请查看应用日志 recreate.log。"
+msg="摄像头回放台容器启动失败，请查看下方日志定位原因。"
 log "${msg}"
-[ -n "${TRIM_TEMP_LOGFILE:-}" ] && echo "${msg}" >>"${TRIM_TEMP_LOGFILE}" 2>/dev/null
+{
+    printf '%s\n' "${msg}"
+    printf '镜像: %s\n授权目录数: %s\n共享目录: %s\n缓存目录: %s\n' "${IMAGE}" "${idx}" "${SHARE_VIDEOS}" "${CACHE_DIR}"
+    printf '\n--- recreate.log 最后 15 行 ---\n'
+    tail -n 15 "${LOG_FILE}" 2>/dev/null || true
+} >>"${TRIM_TEMP_LOGFILE:-/dev/null}" 2>/dev/null
 exit 1

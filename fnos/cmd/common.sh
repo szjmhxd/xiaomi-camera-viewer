@@ -8,17 +8,13 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 if [ -n "${TRIM_APPDEST:-}" ]; then
     APP_DIR="${TRIM_APPDEST}"
-    APP_ROOT="$(cd "${TRIM_APPDEST}/.." 2>/dev/null && pwd || echo "/var/apps/${APPNAME}")"
-elif [ -d "/var/apps/${APPNAME}" ]; then
+elif [ -d "/var/apps/${APPNAME}/target" ]; then
     APP_DIR="/var/apps/${APPNAME}/target"
-    APP_ROOT="/var/apps/${APPNAME}"
 else
-    APP_DIR="/var/apps/${APPNAME}/target"
-    APP_ROOT="/var/apps/${APPNAME}"
+    APP_DIR="/vol1/@appcenter/${APPNAME}"
 fi
 
-PKGVAR="${TRIM_PKGVAR:-${APP_ROOT}/var}"
-SHARE_VIDEOS="${APP_ROOT}/share/${APPNAME}/videos"
+PKGVAR="${TRIM_PKGVAR:-/var/apps/${APPNAME}/var}"
 CACHE_DIR="${PKGVAR}/cache"
 AUTH_FILE="${PKGVAR}/authorized_paths.list"
 CONTAINER_SIG_FILE="${PKGVAR}/container.sig"
@@ -27,19 +23,69 @@ HOST_PORT="${CAM_HOST_PORT:-18765}"
 INNER_PORT="${CAM_INNER_PORT:-8765}"
 LOG_FILE="${PKGVAR}/fpk.log"
 
+# 应用共享目录：fnOS 会把 data-share 的宿主路径放进 TRIM_DATA_SHARE_PATHS
+# （新版是 /vol1/@appshare/<app>/videos，旧版可能在 /var/apps/...），优先用它。
+resolve_share_videos() {
+    local raw="${TRIM_DATA_SHARE_PATHS:-}" first="" cand
+    raw="${raw//$'\r'/}"
+    if [ -n "${raw}" ]; then
+        # 可能多个路径用冒号 / 分号 / 换行分隔，取第一个 videos 目录（或第一个路径）
+        local IFS=$'\n:;,'
+        for cand in ${raw}; do
+            cand="${cand#"${cand%%[![:space:]]*}"}"
+            cand="${cand%"${cand##*[![:space:]]}"}"
+            [ -n "${cand}" ] || continue
+            if [ -z "${first}" ]; then
+                first="${cand}"
+            fi
+            case "${cand%/}" in
+                */videos) first="${cand}"; break ;;
+            esac
+        done
+    fi
+    if [ -n "${first}" ]; then
+        printf '%s' "${first}"
+        return 0
+    fi
+    for cand in "/vol1/@appshare/${APPNAME}/videos" \
+                "/var/apps/${APPNAME}/share/${APPNAME}/videos" \
+                "${APP_DIR}/../share/${APPNAME}/videos"; do
+        if [ -d "${cand}" ] || [ -d "$(dirname "${cand}")" ]; then
+            printf '%s' "${cand}"
+            return 0
+        fi
+    done
+    printf '%s' "/vol1/@appshare/${APPNAME}/videos"
+}
+SHARE_VIDEOS="$(resolve_share_videos)"
+
 if [ -n "${CAM_IMAGE:-}" ]; then
     IMAGE="${CAM_IMAGE}"
-elif [ -f "${APP_DIR}/image" ]; then
-    IMAGE="$(tr -d '\r\n' < "${APP_DIR}/image")"
 else
-    IMAGE="ghcr.io/szjmhxd/xiaomi-camera-viewer:${TRIM_APPVER:-1.5.0}"
+    IMAGE=""
+    for _img in "${APP_DIR}/image" "${APP_DIR}/target/image" \
+                "${HERE}/../image" "${HERE}/../target/image"; do
+        if [ -f "${_img}" ]; then
+            IMAGE="$(tr -d '\r\n' < "${_img}")"
+            [ -n "${IMAGE}" ] && break
+        fi
+    done
+    if [ -z "${IMAGE}" ]; then
+        IMAGE="ghcr.io/szjmhxd/xiaomi-camera-viewer:${TRIM_APPVER:-1.5.1}"
+    fi
 fi
 
 mkdir -p "${PKGVAR}" 2>/dev/null || true
 
+# 运行日志只写文件，避免把整段环境变量塞进应用中心弹窗
 log() {
     printf '%s %s\n' "$(date '+%F %T')" "$*" >>"${LOG_FILE}" 2>/dev/null || true
-    [ -n "${TRIM_TEMP_LOGFILE:-}" ] && printf '%s\n' "$*" >>"$TRIM_TEMP_LOGFILE" 2>/dev/null || true
+    return 0
+}
+
+# 给应用中心弹窗 / 安装向导看的简短提示
+user_msg() {
+    [ -n "${TRIM_TEMP_LOGFILE:-}" ] && printf '%s\n' "$*" >>"${TRIM_TEMP_LOGFILE}" 2>/dev/null || true
     return 0
 }
 

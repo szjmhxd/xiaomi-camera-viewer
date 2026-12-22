@@ -20,6 +20,6 @@ fi
 
 if ! command -v docker >/dev/null 2>&1; then
     log "提示：未检测到 docker 命令，应用可能启动失败。请在飞牛「Docker」中确认服务已开启。"
-    [ -n "${TRIM_TEMP_LOGFILE:-}" ] && echo "未检测到 docker 命令，请确认飞牛 Docker 服务已开启。" >>"${TRIM_TEMP_LOGFILE}" 2>/dev/null
+    user_msg "未检测到 docker 命令，请确认飞牛 Docker 服务已开启。"
 fi
 exit 0

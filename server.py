@@ -41,7 +41,7 @@ from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-VERSION = "1.4.0"
+VERSION = "1.5.0"
 
 # 米家 SD 卡文件名：<当天小时>H? 实际为 <分钟内分钟>M<秒>S_<unix 起始时间戳>.mp4
 NAME_RE = re.compile(r"^(\d{1,3})M(\d{1,2})S_(\d{9,11})\.mp4$", re.I)
@@ -59,6 +59,21 @@ CREATE_NO_WINDOW = 0x08000000 if os.name == "nt" else 0
 # --------------------------------------------------------------------------
 
 def which(name: str) -> str | None:
+    # 显式指定 ffmpeg / ffprobe（飞牛 fnOS 内置运行、或自定义安装位置）
+    env_keys = {
+        "ffmpeg": ("CAM_FFMPEG", "PM_FFMPEG"),
+        "ffprobe": ("CAM_FFPROBE", "PM_FFPROBE"),
+    }.get(name, ())
+    for key in env_keys:
+        configured = os.environ.get(key, "").strip()
+        if configured and Path(configured).is_file():
+            return configured
+    if name == "ffprobe":
+        ffmpeg_env = (os.environ.get("CAM_FFMPEG") or os.environ.get("PM_FFMPEG") or "").strip()
+        if ffmpeg_env:
+            sibling = Path(ffmpeg_env).with_name("ffprobe.exe" if os.name == "nt" else "ffprobe")
+            if sibling.is_file():
+                return str(sibling)
     p = shutil.which(name)
     if p:
         return p
@@ -78,6 +93,121 @@ def which(name: str) -> str | None:
 
 FFMPEG = which("ffmpeg")
 FFPROBE = which("ffprobe")
+
+
+# ---- 授权目录（fnOS「可访问文件」授权 / 容器内挂载收口）----
+
+def split_allowed_paths(raw: str) -> list[str]:
+    """解析授权目录：兼容冒号 / 分号 / 逗号 / 换行分隔与 JSON 数组格式。"""
+    text = (raw or "").strip()
+    if not text:
+        return []
+    if text.startswith("["):
+        try:
+            parsed = json.loads(text)
+            if isinstance(parsed, list):
+                out: list[str] = []
+                for item in parsed:
+                    if isinstance(item, str):
+                        out.extend(split_allowed_paths(item))
+                return out
+        except ValueError:
+            pass
+    # Windows 上冒号要保留给盘符（C:\...），其余分隔符照常拆分
+    pattern = r"[\r\n;,]+" if os.name == "nt" else r"[\r\n,;:]+"
+    items: list[str] = []
+    for part in re.split(pattern, text):
+        cleaned = part.strip().strip("[]\"'").strip()
+        if cleaned:
+            items.append(cleaned)
+    return items
+
+
+def _norm_real(path) -> str:
+    text = os.path.expanduser(str(path))
+    try:
+        return os.path.normcase(os.path.realpath(text))
+    except OSError:
+        return os.path.normcase(os.path.abspath(text))
+
+
+def _path_under(target, root) -> bool:
+    t, r = _norm_real(target), _norm_real(root)
+    if t == r:
+        return True
+    return t.startswith(r.rstrip(os.sep) + os.sep)
+
+
+def configured_roots() -> list[str]:
+    """CAM_ALLOWED_ROOTS 指定的可访问根目录；空表示不限制（本机/普通 Docker）。
+
+    每次调用重新读取环境变量，测试或运行期修改后立即生效。
+    """
+    raw = os.environ.get("CAM_ALLOWED_ROOTS", "").strip()
+    if not raw:
+        return []
+    roots: list[str] = []
+    for item in split_allowed_paths(raw):
+        if not os.path.isabs(item):
+            continue
+        try:
+            if not os.path.isdir(item):
+                continue
+        except OSError:
+            continue
+        norm = os.path.normpath(item)
+        if norm not in roots:
+            roots.append(norm)
+    return roots
+
+
+def root_labels() -> dict[str, str]:
+    """CAM_ROOT_LABELS：JSON 对象或 `路径=名称` 行，给授权目录起展示名。"""
+    raw = os.environ.get("CAM_ROOT_LABELS", "").strip()
+    if not raw:
+        return {}
+    try:
+        data = json.loads(raw)
+        if isinstance(data, dict):
+            return {str(k): str(v) for k, v in data.items() if str(v).strip()}
+    except ValueError:
+        pass
+    out: dict[str, str] = {}
+    for line in raw.splitlines():
+        for sep in ("=", "|", "\t"):
+            if sep in line:
+                k, v = line.split(sep, 1)
+                if k.strip() and v.strip():
+                    out[k.strip()] = v.strip()
+                break
+    return out
+
+
+def path_allowed(path, cache_dir=None, include_uploads: bool = True) -> bool:
+    """授权目录配置存在时，只允许授权根及其子目录；内部上传目录额外放行。"""
+    roots = configured_roots()
+    if not roots:
+        return True
+    if any(_path_under(path, root) for root in roots):
+        return True
+    if include_uploads and cache_dir is not None:
+        upload_root = Path(cache_dir) / "uploads"
+        if _path_under(path, upload_root):
+            return True
+    return False
+
+
+def is_upload_root(path, cache_dir) -> bool:
+    if cache_dir is None:
+        return False
+    upload_root = Path(cache_dir) / "uploads"
+    return _path_under(path, upload_root)
+
+
+def volume_label(path: str) -> str:
+    """Linux /volN 挂载点显示成「存储空间N」，与 fnOS 文件管理器一致。"""
+    m = re.fullmatch(r"/vol(\d+)/?", str(path or ""))
+    return f"存储空间{m.group(1)}" if m else str(path or "")
 
 
 def human_size(n: float) -> str:
@@ -230,6 +360,18 @@ def list_drives() -> list[dict]:
     """列出盘符。Windows 走 GetLogicalDrives 位掩码，比逐个 exists() 快得多，
     也不会在掉线的映射盘上卡住。"""
     out: list[dict] = []
+    roots = configured_roots()
+    if roots:
+        # 授权目录模式（fnOS fpk / CAM_ALLOWED_ROOTS）：只列出允许多选的目录，
+        # 不把容器内 /、/videos、/cache 等目录交给前端。
+        labels = root_labels()
+        single = len(roots) == 1
+        for root in roots:
+            name = labels.get(root) or labels.get(os.path.normpath(root))
+            if not name:
+                name = "授权目录" if single else volume_label(os.path.basename(root) or root)
+            out.append({"path": root, "name": name, "kind": "local"})
+        return out
     if os.name == "nt":
         try:
             import ctypes
@@ -269,7 +411,7 @@ def list_drives() -> list[dict]:
         for p in SYSTEM_MOUNT_HINTS + tuple(_linux_mount_points()):
             if p not in seen and os.path.isdir(p):
                 seen.add(p)
-                out.append({"path": p, "name": p, "kind": "local"})
+                out.append({"path": p, "name": volume_label(p), "kind": "local"})
     return out
 
 
@@ -317,10 +459,17 @@ def list_subdirs(path: Path) -> list[dict]:
                     continue
             except OSError:
                 continue
-            if e.name.startswith(".") or e.name in SKIP_DIRS:
+            name = e.name
+            # 与 fnOS 文件管理器一致：跳过隐藏目录、@ 开头的系统目录与 lost+found
+            if name.startswith((".", "@")) or name == "lost+found" or name in SKIP_DIRS:
                 continue
+            try:
+                mtime = e.stat().st_mtime
+            except OSError:
+                mtime = 0
             has_video = _quick_has_mp4(e.path, 2, budget) if budget[0] > 0 else False
-            items.append({"name": e.name, "path": e.path, "video": has_video})
+            items.append({"name": name, "path": e.path, "video": has_video,
+                          "mtime": int(mtime)})
     items.sort(key=lambda x: (not x["video"], x["name"].lower()))
     return items
 
@@ -569,7 +718,7 @@ ENCODER_HW_ORDER = ("nvenc", "qsv", "vaapi")
 
 class Encoder:
     def __init__(self, cache_dir: Path, height=720, fps=15, crf=26, max_gb=20.0,
-                 mode="auto"):
+                 mode="auto", hwdecode=None):
         self.cache_dir = cache_dir
         self.vdir = cache_dir / "v"
         self.tdir = cache_dir / "thumb"
@@ -579,6 +728,12 @@ class Encoder:
         self.fps = fps
         self.crf = crf
         self.max_bytes = int(max_gb * 1024 ** 3)
+        if hwdecode is None:
+            raw = os.environ.get("CAM_HWDECODE", "auto").strip().lower()
+            hwdecode = raw not in ("0", "off", "false", "no", "disable", "disabled")
+        # 硬件解码：配合硬件编码时优先用 VAAPI / QSV / NVDEC 解 HEVC，
+        # 省掉 CPU 软解的占用；失败会自动回退到软件解码。
+        self.hwdecode = bool(hwdecode)
         self._jobs: dict[str, threading.Thread] = {}
         self._lock = threading.Lock()
         self._state_lock = threading.Lock()
@@ -736,6 +891,8 @@ class Encoder:
             "active": active,
             "activeLabel": ENCODER_LABELS.get(active, active),
             "hardware": active != "cpu",
+            "hwdecode": bool(self.hwdecode and active in ENCODER_HW_ORDER),
+            "hwdecodeEnabled": self.hwdecode,
             "fallback": bool(reason),
             "fallbackReason": reason,
             "device": device,
@@ -798,9 +955,36 @@ class Encoder:
             "-fps_mode", "cfr", "-r", str(self.fps),
         ]
 
-    def _cmd(self, src: str, ss: float | None, dur: float | None) -> list[str]:
+    def decode_args(self, mode: str | None = None, hw: bool | None = None) -> list[str]:
+        """输入侧硬件解码参数（放在 -i 之前）。
+
+        硬件解码输出默认回落到系统内存，后面的 scale / hwupload 滤镜链保持不变，
+        避免 VAAPI / QSV 滤镜语法差异导致起播失败；解码失败会自动回退软件解码。
+        """
+        m = mode or self.active
+        use = self.hwdecode if hw is None else hw
+        if not use or m not in ENCODER_HW_ORDER:
+            return []
+        if m == "vaapi":
+            args = ["-hwaccel", "vaapi"]
+            if self.device:
+                args += ["-hwaccel_device", self.device]
+            return args
+        if m == "qsv":
+            return ["-hwaccel", "qsv"]
+        return ["-hwaccel", "cuda"]
+
+    def hw_attempts(self) -> list[bool]:
+        """解码尝试顺序：硬件编码模式下先试硬件解码，失败再回退软件解码。"""
+        if self.hwdecode and self.active in ENCODER_HW_ORDER:
+            return [True, False]
+        return [False]
+
+    def _cmd(self, src: str, ss: float | None, dur: float | None,
+             hw: bool | None = None) -> list[str]:
         mode = self.active
         cmd = self.ffmpeg_head(mode)
+        cmd += self.decode_args(mode, hw)
         if ss and ss > 0:
             cmd += ["-ss", f"{ss:.3f}"]
         cmd += ["-i", src]
@@ -811,9 +995,10 @@ class Encoder:
         cmd += ["-c:a", "aac", "-b:a", "64k", "-ac", "1", "-ar", "16000"]
         return cmd
 
-    def stream(self, src: str, ss: float | None, dur: float | None) -> subprocess.Popen:
+    def stream(self, src: str, ss: float | None, dur: float | None,
+               hw: bool | None = None) -> subprocess.Popen:
         """fMP4 流式输出，首字节约 1 秒，用于立即起播。"""
-        cmd = self._cmd(src, ss, dur)
+        cmd = self._cmd(src, ss, dur, hw=hw)
         cmd += ["-movflags", "frag_keyframe+empty_moov+default_base_moof",
                 "-f", "mp4", "pipe:1"]
         return subprocess.Popen(
@@ -821,25 +1006,58 @@ class Encoder:
             creationflags=CREATE_NO_WINDOW,
         )
 
+    def open_stream(self, src: str, ss: float | None, dur: float | None):
+        """启动流式转码并预读第一块数据。
+
+        硬件解码失败通常会在输出任何字节前退出，这里在发送响应头之前就探测到，
+        自动退回软件解码重试，对浏览器完全透明。返回 (proc, first_chunk, used_hw)。
+        """
+        last_hw: bool | None = None
+        for hw in self.hw_attempts():
+            proc = self.stream(src, ss, dur, hw=hw)
+            last_hw = hw
+            first = b""
+            try:
+                if proc.stdout is not None:
+                    first = proc.stdout.read(65536)
+            except (OSError, ValueError):
+                first = b""
+            if first:
+                return proc, first, hw
+            try:
+                if proc.poll() is None:
+                    proc.kill()
+                proc.wait(timeout=3)
+            except Exception:
+                pass
+        return None, b"", bool(last_hw)
+
     def cache(self, sid: str, src: str) -> Path | None:
         out = self.video_path(sid)
         if self.is_cached(sid):
             return out
         tmp = out.with_name(out.stem + f".{os.getpid()}.part")
-        cmd = self._cmd(src, None, None) + ["-movflags", "+faststart", "-f", "mp4", str(tmp)]
         with self._sem:
-            try:
-                r = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                                   creationflags=CREATE_NO_WINDOW, timeout=900)
-                if r.returncode != 0 or not tmp.is_file() or tmp.stat().st_size < 4096:
-                    tmp.unlink(missing_ok=True)
-                    return None
-                tmp.replace(out)
-                self.enforce_limit()
-                return out
-            except (OSError, subprocess.SubprocessError):
+            for hw in self.hw_attempts():
                 tmp.unlink(missing_ok=True)
-                return None
+                cmd = self._cmd(src, None, None, hw=hw) + [
+                    "-movflags", "+faststart", "-f", "mp4", str(tmp)]
+                try:
+                    r = subprocess.run(cmd, stdout=subprocess.DEVNULL,
+                                       stderr=subprocess.DEVNULL,
+                                       creationflags=CREATE_NO_WINDOW, timeout=900)
+                except (OSError, subprocess.SubprocessError):
+                    tmp.unlink(missing_ok=True)
+                    continue
+                if r.returncode == 0 and tmp.is_file() and tmp.stat().st_size >= 4096:
+                    try:
+                        tmp.replace(out)
+                        self.enforce_limit()
+                        return out
+                    except OSError:
+                        pass
+                tmp.unlink(missing_ok=True)
+            return None
 
     def enforce_limit(self) -> None:
         """按 mtime 淘汰最旧缓存，保留最近 10 分钟写的不动。"""
@@ -936,9 +1154,10 @@ class App:
     """
 
     def __init__(self, cache_dir: Path, height, fps, crf, max_gb,
-                 root: Path | None = None, encoder_mode="auto"):
+                 root: Path | None = None, encoder_mode="auto", hwdecode=None):
         self.cache_dir = cache_dir
-        self.encoder = Encoder(cache_dir, height, fps, crf, max_gb, encoder_mode)
+        self.encoder = Encoder(cache_dir, height, fps, crf, max_gb, encoder_mode,
+                               hwdecode=hwdecode)
         self.index: Index | None = None
         self.root: Path | None = None
         self.started = time.time()
@@ -960,6 +1179,8 @@ class App:
         target = Path(os.path.normpath(str(target)))
         if not target.is_dir():
             raise NotADirectoryError(str(target))
+        if not path_allowed(target, self.cache_dir):
+            raise PermissionError(str(target))
 
         with self._lock:
             if self.scanning:
@@ -996,15 +1217,19 @@ class App:
         save_config(self.cache_dir, cfg)
 
     # -- 状态 -------------------------------------------------------------
+    def root_allowed(self) -> bool:
+        return bool(self.root) and path_allowed(self.root, self.cache_dir)
+
     def status(self) -> dict:
         idx = self.index
+        root_ok = bool(self.root) and path_allowed(self.root, self.cache_dir)
         return {
-            "root": str(self.root) if self.root else None,
-            "name": self.root.name if self.root else None,
-            "scanning": self.scanning,
-            "error": self.scan_error,
-            "stats": idx.stats() if idx else None,
-            "recent": self.recent,
+            "root": str(self.root) if root_ok else None,
+            "name": self.root.name if root_ok else None,
+            "scanning": self.scanning if root_ok else False,
+            "error": self.scan_error if root_ok else "",
+            "stats": idx.stats() if (idx and root_ok) else None,
+            "recent": [p for p in self.recent if path_allowed(p, self.cache_dir)],
         }
 
 
@@ -1262,6 +1487,14 @@ class Handler(BaseHTTPRequestHandler):
         except Exception:
             bound_host, bound_port = "127.0.0.1", 8765
         lan = lan_addresses(bound_port) if bound_host in ("0.0.0.0", "", "::") else []
+        roots = configured_roots()
+        labels = root_labels()
+        drive_info = []
+        for r in roots:
+            name = labels.get(r) or labels.get(os.path.normpath(r))
+            if not name:
+                name = "授权目录" if len(roots) == 1 else volume_label(os.path.basename(r) or r)
+            drive_info.append({"path": r, "name": name})
         self._json({
             "version": VERSION,
             "root": st["root"],
@@ -1270,6 +1503,8 @@ class Handler(BaseHTTPRequestHandler):
             "error": st["error"],
             "lan": lan,
             "lan_enabled": bool(lan),
+            "restricted": bool(roots),
+            "authorized_roots": drive_info,
             "stats": st["stats"] or {
                 "files": 0, "bytes": 0, "days": 0, "cameras": [],
                 "skipped": 0, "scan_seconds": 0, "first": None, "last": None,
@@ -1304,7 +1539,7 @@ class Handler(BaseHTTPRequestHandler):
         self._json(self.app.status())
 
     def _api_days(self, q):
-        idx = self.app.index
+        idx = self.app.index if self.app.root_allowed() else None
         self._json(idx.day_list() if idx else [])
 
     # -- 目录浏览 ---------------------------------------------------------
@@ -1315,22 +1550,31 @@ class Handler(BaseHTTPRequestHandler):
         raw = q.get("path", "")
         if not raw:
             return self._json({"path": "", "parent": None, "dirs": [], "root": True})
-        p = Path(raw)
+        p = Path(os.path.normpath(raw))
+        if configured_roots() and not path_allowed(p, self.app.cache_dir):
+            return self._err(403, "只能选择飞牛「授权目录」中的文件夹，请从上方「授权目录」进入")
         if not p.is_dir():
             return self._err(404, f"目录不存在或无权访问：{raw}")
         try:
             dirs = list_subdirs(p)
         except OSError as exc:
             return self._err(403, f"无法读取该目录：{exc.strerror or exc}")
-        self._json({"path": str(p), "parent": parent_of(p), "dirs": dirs, "root": False})
+        parent = parent_of(p)
+        if parent and configured_roots() and not path_allowed(parent, self.app.cache_dir):
+            parent = None
+        self._json({"path": str(p), "parent": parent, "dirs": dirs, "root": False})
 
     def _api_open(self, q):
         """切换录像目录，扫描在后台跑，前端轮询 /api/scan。"""
         raw = q.get("path", "").strip()
         if not raw:
             return self._err(400, "缺少 path 参数")
+        if configured_roots() and not path_allowed(raw, self.app.cache_dir):
+            return self._err(403, "只能选择飞牛「授权目录」中的文件夹，请从上方「授权目录」进入")
         try:
             res = self.app.set_root(raw, wait=False)
+        except PermissionError:
+            return self._err(403, "只能选择飞牛「授权目录」中的文件夹")
         except NotADirectoryError:
             return self._err(400, f"不是一个有效目录：{raw}")
         except RuntimeError as exc:
@@ -1342,6 +1586,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._err(400, "还没有选择录像目录")
         try:
             self.app.set_root(self.app.root, wait=False)
+        except PermissionError:
+            return self._err(403, "当前录像目录不在飞牛「授权目录」中，请重新选择")
         except RuntimeError as exc:
             return self._err(409, str(exc))
         self._json({"ok": True, "scanning": True})
@@ -1349,8 +1595,11 @@ class Handler(BaseHTTPRequestHandler):
     def _seg(self, q):
         """取片段：统一处理"还没选目录"和"片段不存在"。"""
         idx = self.app.index
-        if not idx:
+        if not idx or not self.app.root:
             self._err(400, "还没有选择录像目录")
+            return None
+        if not self.app.root_allowed():
+            self._err(403, "当前录像目录不在飞牛「授权目录」中，请重新选择")
             return None
         seg = idx.get(q.get("id", ""))
         if not seg:
@@ -1362,7 +1611,7 @@ class Handler(BaseHTTPRequestHandler):
         day = q.get("date", "")
         if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", day):
             return self._err(400, "date 需为 YYYY-MM-DD")
-        idx = self.app.index
+        idx = self.app.index if self.app.root_allowed() else None
         if not idx:
             return self._json({"date": day, "count": 0, "seconds": 0, "segments": []})
         segs = idx.day_segments(day)
@@ -1435,7 +1684,9 @@ class Handler(BaseHTTPRequestHandler):
         left = max(0.3, seg.dur - ss)
         dur = min(left, want) if want > 0 else left
 
-        proc = self.app.encoder.stream(seg.path, ss, dur)
+        proc, first, _used_hw = self.app.encoder.open_stream(seg.path, ss, dur)
+        if proc is None:
+            return self._err(500, "转码失败：解码器没有输出")
 
         self.send_response(200)
         self.send_header("Content-Type", "video/mp4")
@@ -1445,6 +1696,8 @@ class Handler(BaseHTTPRequestHandler):
 
         sent = 0
         try:
+            self.wfile.write(first)
+            sent += len(first)
             assert proc.stdout is not None
             while True:
                 chunk = proc.stdout.read(65536)
@@ -1472,7 +1725,8 @@ class Handler(BaseHTTPRequestHandler):
         day = q.get("date", "")
         if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", day):
             return self._err(400, "date 需为 YYYY-MM-DD")
-        segs = self.app.index.day_segments(day) if self.app.index else []
+        segs = (self.app.index.day_segments(day)
+                if (self.app.index and self.app.root_allowed()) else [])
         if not segs:
             return self._err(404, "该日期没有录像")
         if not FFMPEG:
@@ -1499,19 +1753,40 @@ class Handler(BaseHTTPRequestHandler):
         listfile.write_text("\n".join(lines) + "\n", "utf-8")
 
         mode = enc.active
-        cmd = enc.ffmpeg_head(mode)
-        cmd += [
-            "-f", "concat", "-safe", "0", "-i", str(listfile),
-            "-map", "0:v:0", "-map", "0:a:0?",
-        ]
-        cmd += enc.encode_args(mode)
-        cmd += [
-            "-c:a", "aac", "-b:a", "96k",
-            "-movflags", "frag_keyframe+empty_moov+default_base_moof",
-            "-f", "mp4", "pipe:1",
-        ]
-        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                                creationflags=CREATE_NO_WINDOW)
+        proc = None
+        first = b""
+        for hw in enc.hw_attempts():
+            cmd = enc.ffmpeg_head(mode)
+            cmd += enc.decode_args(mode, hw)
+            cmd += [
+                "-f", "concat", "-safe", "0", "-i", str(listfile),
+                "-map", "0:v:0", "-map", "0:a:0?",
+            ]
+            cmd += enc.encode_args(mode)
+            cmd += [
+                "-c:a", "aac", "-b:a", "96k",
+                "-movflags", "frag_keyframe+empty_moov+default_base_moof",
+                "-f", "mp4", "pipe:1",
+            ]
+            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE,
+                                    stderr=subprocess.DEVNULL,
+                                    creationflags=CREATE_NO_WINDOW)
+            try:
+                first = proc.stdout.read(262144) if proc.stdout is not None else b""
+            except (OSError, ValueError):
+                first = b""
+            if first:
+                break
+            try:
+                if proc.poll() is None:
+                    proc.kill()
+                proc.wait(timeout=3)
+            except Exception:
+                pass
+            proc = None
+        if proc is None or not first:
+            listfile.unlink(missing_ok=True)
+            return self._err(500, "导出失败：解码器没有输出")
 
         name = f"{day}_{q.get('from', '0000')}-{q.get('to', '2400')}.mp4".replace(":", "")
         self.send_response(200)
@@ -1521,6 +1796,7 @@ class Handler(BaseHTTPRequestHandler):
         self.close_connection = True
         self.end_headers()
         try:
+            self.wfile.write(first)
             assert proc.stdout is not None
             while True:
                 chunk = proc.stdout.read(262144)
@@ -1567,6 +1843,10 @@ def build_parser():
                    help="视频编码方式：auto 自动优先核显/独显、cpu 纯 CPU、"
                         "vaapi 核显/显卡、qsv Intel 核显、nvenc NVIDIA 独显；"
                         "也可用环境变量 CAM_ENCODER 指定")
+    p.add_argument("--hwdecode", dest="hwdecode", action="store_true", default=None,
+                   help="硬件编码模式下同时使用硬件解码（默认开启，可用 CAM_HWDECODE=0 关闭）")
+    p.add_argument("--no-hwdecode", dest="hwdecode", action="store_false",
+                   help="关闭硬件解码，只做硬件编码（输入始终用 CPU 解码）")
     p.add_argument("--no-browser", action="store_true", help="不自动打开浏览器")
     p.add_argument("--version", action="version", version=f"%(prog)s {VERSION}")
     return p
@@ -1595,27 +1875,33 @@ def main(argv=None) -> int:
     saved_encoder = load_config(cache_dir).get("encoder")
     encoder_mode = args.encoder or os.environ.get("CAM_ENCODER") or saved_encoder or "auto"
     app = App(cache_dir, args.height, args.fps, args.crf, args.cache_max_gb,
-              encoder_mode=encoder_mode)
-    print(f"[*] 转码方式 : {app.encoder.describe()}")
+              encoder_mode=encoder_mode, hwdecode=args.hwdecode)
+    print(f"[*] 转码方式 : {app.encoder.describe()}"
+          + ("（含硬件解码）" if app.encoder.hwdecode and app.encoder.active in ENCODER_HW_ORDER
+             else ("（硬件解码已关闭）" if not app.encoder.hwdecode else "")))
     if app.encoder.fallback_reason:
         print(f"[!] {app.encoder.fallback_reason}", file=sys.stderr)
 
-    # 初始目录：命令行 --root 优先，其次上次打开过的
+    # 初始目录：命令行 --root 最优先；其次是网页里上次选的（重启后不会又被默认 /videos 覆盖）；
+    # 都不可用时再用环境变量 CAM_ROOT（容器默认 /videos）兜底。
     candidates: list[Path] = []
     if args.root:
         candidates.append(Path(args.root).expanduser())
     last = load_config(cache_dir).get("root")
     if last:
         candidates.append(Path(last))
+    env_root = os.environ.get("CAM_ROOT", "").strip()
+    if not args.root and env_root:
+        candidates.append(Path(env_root).expanduser())
 
     chosen: Path | None = None
     for cand in candidates:
         try:
-            if cand.is_dir():
+            if cand.is_dir() and path_allowed(cand, cache_dir):
                 chosen = cand
                 break
             if args.root:
-                print(f"[!] 目录不存在，忽略：{cand}", file=sys.stderr)
+                print(f"[!] 目录不存在或未授权，忽略：{cand}", file=sys.stderr)
         except OSError:
             continue
 

@@ -23,7 +23,6 @@ echo "[*] 录像目录 : $ROOT"
 echo "[*] 缓存目录 : $CACHE (上限 ${CAM_CACHE_MAX_GB:-20} GB)"
 
 exec python3 /app/server.py \
-    --root "$ROOT" \
     --cache "$CACHE" \
     --host "${CAM_HOST:-0.0.0.0}" \
     --port "${CAM_PORT:-8765}" \

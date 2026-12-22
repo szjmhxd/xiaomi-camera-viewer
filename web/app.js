@@ -33,6 +33,7 @@
     // 文件夹选择器
     fsModal: $("#fsModal"), fsDrives: $("#fsDrives"), fsPath: $("#fsPath"),
     fsList: $("#fsList"), fsUp: $("#fsUp"), fsRecent: $("#fsRecent"),
+    fsNote: $("#fsNote"),
     fsHint: $("#fsHint"), fsOk: $("#fsOk"), fsCancel: $("#fsCancel"), fsClose: $("#fsClose"),
     fsUploadBtn: $("#fsUploadBtn"), fsUploadInput: $("#fsUploadInput"),
     fsUploadState: $("#fsUploadState"), fsNet: $("#fsNet"),
@@ -83,6 +84,13 @@
   };
   const esc = (s) => String(s).replace(/[&<>"']/g, (c) =>
     ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+  const shortTime = (sec) => {
+    if (!sec) return "";
+    const d = new Date(sec * 1000);
+    const now = new Date();
+    const y = d.getFullYear() === now.getFullYear() ? "" : `${d.getFullYear()}-`;
+    return `${y}${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  };
 
   const api = async (path, opts) => {
     const r = await fetch(path, opts);
@@ -749,6 +757,12 @@
     el.fsModal.hidden = false;
     if (hint) el.fsHint.textContent = hint;
     else el.fsHint.textContent = "选中包含录像的目录，点右下角确认";
+    if (el.fsNote) {
+      const restricted = !!(S.cfg && S.cfg.restricted);
+      el.fsNote.innerHTML = restricted
+        ? "仅列出<strong>飞牛「授权目录」</strong>中允许访问的文件夹，不能选择其他目录。"
+        : "下面列的是<strong>运行服务的那台电脑</strong>上的磁盘；手机连同一网络时，选的也是这些盘。";
+    }
 
     el.fsRecent.innerHTML = "";
     const recent = (S.cfg && S.cfg.recent) || [];
@@ -860,11 +874,14 @@
       drives = await api("/api/fs/drives");
     } catch (_) {}
     el.fsDrives.innerHTML = "";
+    if (!drives.length && S.cfg && S.cfg.restricted) {
+      el.fsDrives.innerHTML = `<span class="fs-no-drive">没有可用的授权目录，请先在飞牛应用中授权文件夹</span>`;
+    }
     for (const d of drives) {
       const b = document.createElement("button");
       b.className = "fs-drive";
       const kindTxt = d.kind === "network" ? "网络" : d.kind === "removable" ? "移动" : "";
-      b.innerHTML = `${d.name}${kindTxt ? `<span class="k">${kindTxt}</span>` : ""}`;
+      b.innerHTML = `${esc(d.name)}${kindTxt ? `<span class="k">${kindTxt}</span>` : ""}`;
       b.title = d.path;
       if (S.fs.path && S.fs.path.toUpperCase().startsWith(d.path.toUpperCase())) {
         b.classList.add("on");
@@ -876,9 +893,10 @@
 
   async function fsGoto(path) {
     S.fs.selected = -1;
+    const restricted = !!(S.cfg && S.cfg.restricted);
     if (!path) {
       el.fsPath.value = "";
-      el.fsList.innerHTML = `<div class="fs-empty">先点上方选择一个磁盘</div>`;
+      el.fsList.innerHTML = `<div class="fs-empty">${restricted ? "先点上方选择「授权目录」" : "先点上方选择一个磁盘"}</div>`;
       return;
     }
     el.fsPath.value = path;
@@ -897,12 +915,13 @@
 
     if (!data.dirs.length) {
       el.fsList.innerHTML =
-        `<div class="fs-empty">这个目录下没有子文件夹${data.dirs.length === 0 ? "，可以直接用当前目录" : ""}</div>`;
+        `<div class="fs-empty">这个目录下没有子文件夹，可以直接用当前目录</div>`;
     } else {
       el.fsList.innerHTML = data.dirs.map((d, i) => `
         <button class="fs-item" data-i="${i}">
           <span class="ico">📁</span>
           <span class="nm">${esc(d.name)}</span>
+          ${d.mtime ? `<span class="meta">${shortTime(d.mtime)}</span>` : ""}
           ${d.video ? '<span class="tag">含视频</span>' : ""}
         </button>`).join("");
       el.fsList.querySelectorAll(".fs-item").forEach((btn) => {
@@ -1008,7 +1027,8 @@
       return "不可用：编码测试未通过";
     }
     if (opt.value === "cpu") return "兼容性最好，占用 CPU";
-    return ENC_DESC[opt.value] || "可用";
+    const base = ENC_DESC[opt.value] || "可用";
+    return S.cfg.encoder.hwdecodeEnabled ? `${base} · 硬件解码 + 编码` : `${base} · 仅硬件编码`;
   }
 
   function renderEncoder() {
@@ -1019,13 +1039,15 @@
       ? `自动 · ${encShort(enc.active)}`
       : (enc.active === enc.mode ? encShort(enc.active) : `${encShort(enc.active)} · 回退`);
     el.encBtnText.textContent = btnText;
-    const tip = `视频转码：${modeLabel} → 实际使用 ${enc.activeLabel}`
+    const hwNote = enc.hwdecode ? " · 硬件解码 + 编码" : (enc.hardware ? " · 仅硬件编码" : "");
+    const tip = `视频转码：${modeLabel} → 实际使用 ${enc.activeLabel}${hwNote}`
       + (enc.fallbackReason ? `（${enc.fallbackReason}）` : "");
     el.encBtn.title = tip;
     el.encBtn.setAttribute("aria-label", tip);
-    el.encStatus.textContent = enc.fallback
+    el.encStatus.textContent = (enc.fallback
       ? `当前实际：${enc.activeLabel}`
-      : (enc.mode === "auto" ? `当前实际：${enc.activeLabel}` : `已启用：${enc.activeLabel}`);
+      : (enc.mode === "auto" ? `当前实际：${enc.activeLabel}` : `已启用：${enc.activeLabel}`))
+      + (enc.hwdecode ? " · 硬件解码" : "");
     el.encStatus.classList.toggle("warn", !!enc.fallback);
 
     const opts = Array.isArray(enc.options) ? enc.options : [];

@@ -99,7 +99,7 @@ try {
             </div>
             <div class="enc-options" id="encoderOptions"></div>
             <div class="enc-warn" id="encoderWarn" hidden></div>
-            <p class="enc-note">选择会立即保存，新播放的片段和导出视频使用该方式；选择硬件但不可用时会自动回退到 CPU。</p>
+            <p class="enc-note">选择会立即保存，新播放的片段和导出视频使用该方式；硬件模式会同时启用硬件解码，失败时自动回退到软件解码或 CPU。</p>
           </div>
         </div>
         <div class="theme-wrap">
@@ -193,7 +193,7 @@ try {
       <button class="icon-btn" id="fsClose" title="关闭">✕</button>
     </header>
 
-    <p class="fs-note">下面列的是<strong>运行服务的那台电脑</strong>上的磁盘；手机连同一网络时，选的也是这些盘。</p>
+    <p class="fs-note" id="fsNote">下面列的是<strong>运行服务的那台电脑</strong>上的磁盘；手机连同一网络时，选的也是这些盘。</p>
 
     <div class="fs-drives" id="fsDrives"></div>
 

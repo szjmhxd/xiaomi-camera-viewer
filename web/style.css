@@ -870,13 +870,15 @@ button:disabled { opacity: .5; cursor: default; }
 .fs-item:hover { background: var(--panel-2); color: var(--txt); }
 .fs-item.on { background: var(--accent-dim); color: var(--accent-2); }
 .fs-item .ico { font-size: 13px; opacity: .8; }
-.fs-item .nm { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.fs-item .nm { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.fs-item .meta { flex: 0 0 auto; font-size: 10.5px; color: var(--txt-mute); font-variant-numeric: tabular-nums; }
 .fs-item .tag {
-  margin-left: auto; flex: 0 0 auto;
+  flex: 0 0 auto;
   font-size: 10px; color: var(--ok);
   padding: 1px 6px; border-radius: 999px;
   background: rgba(53, 196, 107, .12);
 }
+.fs-no-drive { font-size: 11.5px; color: var(--txt-mute); padding: 4px 2px; line-height: 1.6; }
 .fs-empty { padding: 34px 12px; text-align: center; color: var(--txt-mute); font-size: 12px; }
 
 .fs-recent { display: flex; flex-wrap: wrap; gap: 6px; padding: 10px 18px 0; }

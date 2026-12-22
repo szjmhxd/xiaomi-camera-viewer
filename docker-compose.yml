@@ -31,6 +31,12 @@ services:
       CAM_CRF: "26"
       # 默认转码方式：auto 自动优先硬件、cpu、vaapi、qsv、nvenc
       CAM_ENCODER: "auto"
+      # 硬件解码：硬件编码模式下同时用 GPU 解 HEVC，失败自动回退软件解码；设为 "0" 可关闭
+      CAM_HWDECODE: "auto"
+      # 可选：只允许浏览这些根目录（冒号 / 分号 / 逗号分隔或 JSON 数组），不填则不限制
+      # CAM_ALLOWED_ROOTS: "/videos"
+      # 可选：给授权目录起展示名
+      # CAM_ROOT_LABELS: '{"/videos":"录像"}'
     # 启用 Intel 核显硬件转码（VAAPI / QSV）时取消下面两行注释；
     # 宿主机必须有 /dev/dri，否则容器会因找不到设备而启动失败。
     # devices:

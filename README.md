@@ -31,7 +31,7 @@ python server.py
 python server.py --root "D:/xiaomi_camera_videos"
 ```
 
-只依赖 Python 3.9+ 和系统里的 ffmpeg，没有 pip 依赖。不想装 Python 也行，两个免安装选择：Windows 用 [Release](https://github.com/szjmhxd/xiaomi-camera-viewer/releases) 里的单文件 `XiaomiCamViewer-1.4.0-win-x64.exe`（把 `ffmpeg.exe`/`ffprobe.exe` 放同目录或加进 PATH），NAS 用 Docker 镜像 `docker compose up -d`，见 [Docker 部署](#docker-部署)。
+只依赖 Python 3.9+ 和系统里的 ffmpeg，没有 pip 依赖。不想装 Python 也行，两个免安装选择：Windows 用 [Release](https://github.com/szjmhxd/xiaomi-camera-viewer/releases) 里的单文件 `XiaomiCamViewer-1.5.0-win-x64.exe`（把 `ffmpeg.exe`/`ffprobe.exe` 放同目录或加进 PATH），NAS 用 Docker 镜像 `docker compose up -d`，见 [Docker 部署](#docker-部署)。
 
 ---
 
@@ -41,10 +41,12 @@ python server.py --root "D:/xiaomi_camera_videos"
 
 ![选择文件夹](docs/screenshot-folder.jpg)
 
-- 顶部是磁盘列表，网络盘会标出来，省得你在一堆映射盘里猜
-- 进入目录后会标记哪些子目录里真的有 mp4（标「含视频」），不用挨个点开试
+- 顶部是磁盘列表，网络盘会标出来，省得你在一堆映射盘里猜；Linux / NAS 上的 `/volN` 会显示为「存储空间N」
+- 进入目录后会标记哪些子目录里真的有 mp4（标「含视频」），并显示修改时间；隐藏目录、`@` 开头的系统目录与 `lost+found` 自动过滤
 - 底部保留最近打开过的 5 个目录，同时显示手机访问地址
 - 选错的代价很低：切过去扫一遍，发现是 0 个片段会自动弹回来让你重选
+- 通过环境变量 `CAM_ALLOWED_ROOTS`（或 fnOS 授权目录）限制访问范围时，文件夹选择器只列出授权目录，越权进入或切换会被服务端以 403 拒绝；`CAM_ROOT_LABELS` 可给这些目录起展示名
+- 目录浏览按 `realpath` 判断是否位于授权根内，`..` 与符号链接逃逸都会被拦截；上传功能内部使用的 `uploads/` 目录不会出现在磁盘列表里
 
 扫描在后台线程跑，网络盘上扫一万个文件要半分钟，期间页面会显示已读取的条目数，不会像卡死一样白等。
 
@@ -107,14 +109,18 @@ docker compose up -d
 | `CAM_CACHE_MAX_GB` | `20` | 缓存上限，NAS 上建议 10–20 |
 | `CAM_HEIGHT` / `CAM_FPS` / `CAM_CRF` | `720` / `15` / `26` | 转码参数，CPU 弱的 NAS 可以降到 480p |
 | `CAM_ENCODER` | `auto` | 默认转码方式：`auto`、`cpu`、`vaapi`、`qsv`、`nvenc`，详见[硬件加速转码](#硬件加速转码) |
+| `CAM_HWDECODE` | `auto`（开启） | 硬件编码模式下同时用硬件解码 HEVC；设为 `0`/`off` 只做硬件编码、始终软件解码 |
+| `CAM_ALLOWED_ROOTS` | 不限制 | 用冒号 / 分号 / 逗号 / 换行或 JSON 数组指定允许浏览的根目录；设置后文件夹选择器只列出这些目录，其他路径返回 403 |
+| `CAM_ROOT_LABELS` | — | 给授权目录起展示名，JSON 对象如 `{"/videos":"共享目录","/nas/0":"录像"}`，或每行 `路径=名称` |
+| `CAM_FFMPEG` / `CAM_FFPROBE` | PATH 自动查找 | 显式指定 ffmpeg / ffprobe 可执行文件路径（也兼容 `PM_FFMPEG` / `PM_FFPROBE`） |
 
 镜像由 GitHub Actions 构建（amd64 + arm64），推 tag 或改主分支都会触发。**首次构建完成后，需要到 GitHub 仓库的 Packages 页面把镜像可见性改成 public**，否则 NAS 拉取会返回 401。不想用现成镜像就本地构建：
 
 ```bash
-docker build -t xiaomi-camera-viewer:1.4.0 .
+docker build -t xiaomi-camera-viewer:1.5.0 .
 ```
 
-然后把 compose 里的 `image:` 换成 `xiaomi-camera-viewer:1.4.0`，或改成 `build: .`。
+然后把 compose 里的 `image:` 换成 `xiaomi-camera-viewer:1.5.0`，或改成 `build: .`。
 
 ### 国内拉取镜像（ghcr.io 被重置）
 
@@ -134,66 +140,73 @@ curl -sI https://ghcr.m.daocloud.io/v2/ | head -1
 
 ```bash
 # 1) 拉
-docker pull ghcr.1ms.run/szjmhxd/xiaomi-camera-viewer:1.4.0
-#    或 docker pull ghcr.nju.edu.cn/szjmhxd/xiaomi-camera-viewer:1.4.0
+docker pull ghcr.1ms.run/szjmhxd/xiaomi-camera-viewer:1.5.0
+#    或 docker pull ghcr.nju.edu.cn/szjmhxd/xiaomi-camera-viewer:1.5.0
 
 # 2) 打回原名（关键，否则 compose 认不到）
-docker tag ghcr.1ms.run/szjmhxd/xiaomi-camera-viewer:1.4.0 \
-           ghcr.io/szjmhxd/xiaomi-camera-viewer:1.4.0
+docker tag ghcr.1ms.run/szjmhxd/xiaomi-camera-viewer:1.5.0 \
+           ghcr.io/szjmhxd/xiaomi-camera-viewer:1.5.0
 
 # 3) 直接起，本地已有镜像就不会再去拉
 docker compose up -d
 ```
 
-飞牛应用同理：先把镜像拉好并打回原名，再启动应用。在飞牛 Docker 界面手动拉取时，地址直接填 `ghcr.1ms.run/szjmhxd/xiaomi-camera-viewer:1.4.0`，拉完在镜像列表里重命名即可。
+飞牛应用同理：先把镜像拉好并打回原名，再启动应用。在飞牛 Docker 界面手动拉取时，地址直接填 `ghcr.1ms.run/szjmhxd/xiaomi-camera-viewer:1.5.0`，拉完在镜像列表里重命名即可。
 
 一点提醒：网上常见的「`/etc/docker/daemon.json` 里配 `registry-mirrors` 做全局加速」，Docker 官方只保证对 `docker.io` 生效，对 `ghcr.io` 不一定管用。**别当主方案**，以前缀替换为准。
 
 ## 飞牛 fnOS 应用
 
-`fnos/` 是可直接打包成 `.fpk` 的工程，用 fnOS 的 `docker-project` 托管容器。装完后桌面会出现图标，点开就是同一个页面，不需要自己写 compose、也不用手动开端口。
+`fnos/` 是可直接打包成 `.fpk` 的工程。1.5.0 起改由生命周期脚本 `cmd/recreate` **自管理 Docker 容器**（不再依赖 `docker-project` / compose 模板），装完后桌面会出现图标，点开就是同一个页面，不需要自己写 compose、也不用手动开端口。
 
-安装后有三件事要清楚：
+安装后有几件事要清楚：
 
 - **录像放哪（两种，推荐第二种）**：
   1. **放进应用共享目录**：文件管理 → 应用文件 → `xiaomi-cam-viewer/videos`。共享目录和你的录像在同一存储卷时，移动过去是一次 rename，不复制数据（100 GB 也是秒级）。
-  2. **直接授权已有目录（推荐）**：录像已经在别的共享文件夹里不想搬，就在飞牛 → 应用 → 摄像头回放台 → 设置 → **授权目录**，勾选那个文件夹，然后重启应用。它会以只读方式挂进容器的 `/nas`，网页里的文件夹选择器直接就能选到。这是 fnOS 官方的目录授权机制，不复制、不占用额外空间。一次只勾一个文件夹；有多路录像目录就勾它们共同的父目录。
+  2. **直接授权已有目录（推荐）**：录像已经在别的共享文件夹里不想搬，就在飞牛 → 应用 → 摄像头回放台 → 设置 → **授权目录 / 可访问文件**，勾选文件夹（**可以一次勾多个**）。每个授权目录都会以只读方式挂进容器的 `/nas/0`、`/nas/1`…，网页的文件夹选择器直接就能选到，且只能在这些授权目录内选择。这是 fnOS 官方的目录授权机制，不复制、不占用额外空间。
+- **授权热生效**：新增 / 删除授权目录保存后，`cmd/config_callback` 会重新解析并对比挂载签名，只有挂载确实变化时才重建容器，配置没变不会打断正在播放的页面。应用中心重启时 `cmd/main start` 也会做同样的自愈，不需要命令行。
+- **多种授权路径格式都兼容**：`cmd/sync_env` 支持 fnOS 各版本可能下发的冒号 / 分号 / 逗号 / 换行分隔与 JSON 数组格式（含引号、空值清空授权），并把结果持久化到 `var/authorized_paths.list`；平台没下发变量（开机自启、升级等时机）时沿用上次记录，升级时还会自动迁移 1.4.x 的 `.env` / `nas_dir.list`。应用日志写在 `var/*.log`，排查授权问题直接看 `sync_env.log` 与 `recreate.log`。
+- **带国内镜像源兜底的自动拉取**：容器首次启动 / 升级时若本地没有对应镜像，会依次尝试 `ghcr.io`、`ghcr.1ms.run`、`ghcr.nju.edu.cn`、`ghcr.m.daocloud.io`，拉取成功后自动 `docker tag` 回原名，NAS 直连 ghcr 不通时也不用手动拉镜像。
 - **端口 18765**：写在 manifest 的 `service_port` 里，飞牛会自动放行；容器内部仍然是 8765。
-- **缓存**写在应用数据目录，上限 15 GB，升级应用不会丢。卸载只删应用本体，录像和缓存保留。
-- **核显转码**：fpk 的 compose 默认把 `/dev/dri` 映射进容器，镜像内置 Intel VAAPI 驱动；装有 Intel 核显的机器（如 i3-8100T 的 UHD 630）升级到 1.4.0 后，顶栏「视频转码」里选「自动」即可用核显。NAS 没有 `/dev/dri` 时，删掉 `fnos/app/docker/docker-compose.yaml` 里的 `devices:` 两行即可，应用会回退到 CPU。
+- **缓存**写在应用数据目录，上限 15 GB，升级应用不会丢。卸载只删应用本体和容器，录像与缓存保留。
+- **核显解码 + 转码**：脚本检测到宿主有 `/dev/dri` 时自动给容器加 `--device /dev/dri:/dev/dri`，镜像内置 Intel VAAPI / QSV 驱动；带 Intel 核显的机器（如 i3-8100T 的 UHD 630）在顶栏「视频转码」里选「自动」或硬件项即可同时使用硬件解码 + 编码，失败自动回退。没有 `/dev/dri` 的机器会自动跳过设备透传并回退 CPU，无需改文件。
 
-挂载走的是 fnOS 官方的「授权目录」机制，录像原地不动：用户在应用设置里勾选文件夹后，平台把路径放进系统变量 `TRIM_DATA_ACCESSIBLE_PATHS`（冒号分隔），`cmd/sync_env` 取其中第一个真实存在的目录写进 compose 同目录 `.env` 的 `NAS_DIR=`，compose 再用 `${NAS_DIR:-默认共享目录}` 做变量替换。**compose 文件本身永远不被脚本改写**，只写 `.env`。写完 `.env` 后 `cmd/recreate` 立刻 `compose up -d --force-recreate` 让挂载生效——安装、升级、授权变更、应用启动（`cmd/main start`）四个时机都走这同一个入口，**全程不需要命令行**：装好 fpk、在设置里勾授权目录，容器就挂上（个别 fnOS 版本配置回调不触发的话，在应用中心重启一次应用即可）。平台没下发变量时（比如开机自启时机），用应用数据目录里持久化的 `nas_dir.list` 恢复上次值。实测 fnOS 把 compose 放在 `/vol1/@appcenter/<应用名>/docker/docker-compose.yaml`（不是 `/var/apps/...`），脚本两处都找。多个授权目录只挂第一个，其余的写进日志提醒勾父目录。
+镜像 tag 的解析规则：打包脚本会把镜像 tag 写进 `app.tgz` 的 `image` 文件，升级时若只想更新 fpk 脚本而不重建镜像，可用 `IMAGE_TAG=<已有版本>` 打包复用。
 
-工程结构：
+### 工程结构
 
 | 文件 | 作用 |
 | --- | --- |
 | `manifest` | 应用元数据：appname、版本、端口、桌面入口 |
-| `config/resource` | 声明 `docker-project` 和共享目录 `xiaomi-cam-viewer/videos` |
+| `config/resource` | 只声明共享目录 `xiaomi-cam-viewer/videos`（容器由脚本管理） |
 | `config/privilege` | 运行身份，用应用专用用户 |
-| `app/docker/docker-compose.yaml` | 容器定义，镜像 tag 与 manifest 版本一致；挂载源用 `${NAS_DIR:-...}` 变量替换，真实路径写在同目录 `.env` |
 | `app/ui/config` | 桌面入口（iframe 打开 18765 端口） |
-| `cmd/main` | `status` 查容器状态；`start` 做一次挂载自愈（走 `recreate`）；启停本体交给应用中心 |
-| `cmd/sync_env` | 把「授权目录」结果（`TRIM_DATA_ACCESSIBLE_PATHS`）写进 compose 的 `.env`，compose 文件不动 |
-| `cmd/recreate` | 统一动作：`sync_env` 写 `.env` → `compose up -d --force-recreate` 让新挂载立刻生效 |
-| `cmd/install_callback` `cmd/upgrade_callback` | 装完 / 升级完调一次 `recreate`，首次安装即自动挂好 |
-| `cmd/config_callback` | 授权目录变更后重写 `.env` 并重建容器 |
-| `cmd/upgrade_init` | 升级前把旧授权收进 `nas_dir.list`，升级后自动恢复 |
+| `cmd/common.sh` | 公共变量、授权路径解析、目录过滤等函数 |
+| `cmd/sync_env` | 解析并持久化 `TRIM_DATA_ACCESSIBLE_PATHS`（多格式兼容 + 旧版本迁移） |
+| `cmd/recreate` | 统一动作：`sync_env` → 拼装 `docker run`（多授权目录只读挂 `/nas/N`、自动透传 `/dev/dri`、写入 `CAM_ALLOWED_ROOTS` / `CAM_ROOT_LABELS`）→ 配置有变才重建容器；镜像缺失时带国内源兜底拉取 |
+| `cmd/main` | `start` 调 `recreate`（开机自愈）；`stop` 停止容器；`status` 查询容器运行状态 |
+| `cmd/install_callback` `cmd/upgrade_callback` | 装完 / 升级完调 `recreate`，首次安装即自动挂好 |
+| `cmd/config_callback` | 授权目录变更后同步并重建容器，热生效 |
+| `cmd/upgrade_init` | 升级前移除旧容器，并把 1.4.x 的授权目录迁移进 `authorized_paths.list` |
+| `cmd/uninstall_init` `cmd/uninstall_callback` | 卸载时清理本应用容器 |
 | `wizard/install` | 安装时的说明页 |
 
-打包需要官方 CLI [fnpack](https://developer.fnnas.com/docs/cli/fnpack) 和 python3：
+### 打包（零依赖 Node，不需要 fnpack）
 
 ```bash
-cd fnos
-FNPACK=/path/to/fnpack ./build.sh
-# 产物：xiaomi-cam-viewer_1.4.0.fpk
+node scripts/build-fpk.mjs                 # 默认 platform=all → dist/xiaomi-cam-viewer_1.5.0.fpk
+node scripts/build-fpk.mjs --platform both # 同时产出 x86 / arm 两个包
+node scripts/build-fpk.mjs --version 1.5.1
+IMAGE_TAG=1.4.0 node scripts/build-fpk.mjs # 复用已存在的镜像 tag
+# 兼容入口（内部同样调用 Node 脚本）：./fnos/build.sh
 ```
 
-`build.sh` 会从 manifest 读版本号、同步写进 compose 的 `image:` 行再打包，两处不会漂移。把生成的 `.fpk` 传到 NAS，应用中心 → 设置 → 手动安装应用即可。
+- 不依赖 fnpack 与开发者证书，Windows / macOS / Linux 都能直接打包。
+- 打包前会强制检查 `cmd/`、`wizard/` 脚本必须是 LF 换行（避免 fnOS 上报 `/bin/bash^M`），并校验 `config/resource` 不再声明 `docker-project`。
+- 自动写入 `manifest` 的 `version` / `platform` / `checksum`（`app.tgz` 的 MD5），`app.tgz` 内同步生成 `image`（镜像 tag），并输出 `dist/SHA256SUMS.txt`。
+- 把生成的 `.fpk` 传到 NAS，应用中心 → 设置 → 手动安装应用即可；1.4.x 覆盖升级可直接保留授权目录与缓存。
 
-fnpack 版本有个坑：**1.3.x 打包要求开发者证书**（从飞牛开发者平台申请后 `fnpack cert import` 导入），否则报 `Developer certificate is not configured`；本地自用可以 `FNPACK_FLAGS=--nosign ./build.sh` 跳过签名。1.2.x 不要求证书，个人自装用它最省事。另外 fnpack 的产物落在**当前工作目录**而不是 `--directory` 指定的目录，`build.sh` 已经处理了这一点。
-
-一条限制要提前说：**网页里的文件夹选择器只能看到挂进容器的目录**。默认是 `/videos`（应用共享目录），授权过的目录是 `/nas`。看不到的地方不是应用偷懒，是 fnOS 的权限模型——应用默认读不到任意 `/vol1/1000/...`，要读就得走「授权目录」这一步。授权是只读的，录像不会被改坏。
+一条限制要提前说：**网页里的文件夹选择器只能看到挂进容器的目录**。默认是 `/videos`（应用共享目录），授权过的目录是 `/nas/0`、`/nas/1`…。看不到的地方不是应用偷懒，是 fnOS 的权限模型——应用默认读不到任意 `/vol1/1000/...`，要读就得走「授权目录」这一步。授权是只读的，录像不会被改坏；fnOS 模式下服务端也通过 `CAM_ALLOWED_ROOTS` 强制收口，越权路径直接 403。
 
 
 ## 硬件加速转码
@@ -209,10 +222,12 @@ fnpack 版本有个坑：**1.3.x 打包要求开发者证书**（从飞牛开发
 | NVIDIA 独显（NVENC） | `h264_nvenc` | NVIDIA 独显 | Linux 需要 NVIDIA 容器运行时并映射 `/dev/nvidia*` |
 
 - 启动和切换时都会用一小段测试画面真实跑一遍对应编码器，**探测通过才标为可用**；不可用的选项会灰掉并显示原因。
+- **硬件解码 + 自动回退**：选中硬件方式时默认同时启用输入侧硬件解码（VAAPI 用 `-hwaccel vaapi` + `-hwaccel_device`，QSV 用 `-hwaccel qsv`，NVENC 用 `-hwaccel cuda`），省掉 HEVC 2304×1296 的 CPU 软解开销。解码器不可用/驱动异常时会在输出任何字节前探测到并**自动改用软件解码重试**，对页面无感；缓存转码与区间导出同样遵循该回退逻辑。
+- 不想用硬件解码可在网页外的启动参数加 `--no-hwdecode` 或设置环境变量 `CAM_HWDECODE=0`，此时仍是「CPU 解码 + 硬件编码」。
 - 选了硬件方式但测试失败（比如设备没映射、驱动缺失）不会让播放报错，而是自动回退到 CPU，并在菜单里显示黄色回退提示。
 - 命令行用 `--encoder` 或环境变量 `CAM_ENCODER` 设置启动时的偏好；优先级为命令行 > 环境变量 > 网页上次保存 > `auto`。
 - Docker 部署时，Intel 核显需要在 compose 里加 `devices: ["/dev/dri:/dev/dri"]`（仓库根目录的 `docker-compose.yml` 已写好注释，取消即可）；NVIDIA 独显还需要安装 nvidia-container-toolkit 并映射 NVIDIA 设备。
-- 飞牛 fnOS 版本的 compose 已经默认加了 `/dev/dri` 映射，i3-8100T 这类带 UHD 630 核显的机器升级后打开页面，顶栏显示「自动 · 核显 VAAPI」或「自动 · 核显 QSV」即表示硬件转码已生效；画面左下角的「实时转码 720p · 核显 VAAPI」也会同步显示实际使用的编码器。
+- 飞牛 fnOS 版本的脚本检测到 `/dev/dri` 会自动透传给容器（无核显则自动跳过），i3-8100T 这类带 UHD 630 核显的机器升级后打开页面，顶栏显示「自动 · 核显 VAAPI」或「自动 · 核显 QSV」即表示硬件解码 + 编码已生效；画面左下角的「实时转码 720p · 核显 VAAPI」也会同步显示实际使用的编码器。
 
 ## 为什么需要服务端转码
 
@@ -309,6 +324,7 @@ macOS    ~/Library/Caches/XiaomiCamViewer
 | `--fps` | `15` | 转码输出帧率。源是可变帧率，统一到固定帧率才能保证时间戳准确 |
 | `--crf` | `26` | 转码质量，越小越清晰、体积越大 |
 | `--encoder` | `auto` | 转码方式：`auto` / `cpu` / `vaapi` / `qsv` / `nvenc`，也可用环境变量 `CAM_ENCODER` |
+| `--hwdecode` / `--no-hwdecode` | 开启 | 硬件编码模式下是否同时启用硬件解码；也可用环境变量 `CAM_HWDECODE=0` 关闭 |
 | `--no-browser` | — | 不自动开浏览器 |
 
 ## 接口
@@ -340,7 +356,7 @@ macOS    ~/Library/Caches/XiaomiCamViewer
 
 默认监听 `0.0.0.0`，同一局域网内的设备都能打开页面，**没有任何认证**。这是为了让手机直接能用，代价也要说清楚：
 
-- 同网段的人可以看到全部录像，并且能浏览这台电脑上所有可读目录里的 mp4
+- 同网段的人可以看到全部录像，并且能浏览这台电脑上所有可读目录里的 mp4（设置了 `CAM_ALLOWED_ROOTS` 时只能浏览授权目录）
 - 也能往缓存目录上传文件
 
 只在自家 Wi-Fi 下用问题不大，但不要放进公共网络。只想本机用：
@@ -371,7 +387,9 @@ web/style.css            界面与六套配色变量
 Dockerfile               容器镜像（自带 ffmpeg）
 docker-compose.yml       NAS 部署模板
 docker-entrypoint.sh     环境变量 → 启动参数
-fnos/                    飞牛 fnOS 应用工程（.fpk）
+scripts/build-fpk.mjs    零依赖 .fpk 打包器（自动校验 LF / checksum / 镜像 tag）
+fnos/                    飞牛 fnOS 应用工程（.fpk 源文件与生命周期脚本）
+tests/                   服务端单元测试（python -m unittest discover -s tests）
 .github/workflows/       镜像构建与发布
 docs/                    README 配图
 run.bat / run.sh         本地启动脚本

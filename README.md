@@ -392,9 +392,13 @@ scripts/build-fpk.mjs    零依赖 .fpk 打包器（原生代码载荷、自动�
 fnos/                    飞牛 fnOS 应用工程（.fpk 源文件与生命周期脚本）
 tests/                   服务端单元测试（python -m unittest discover -s tests）
 .github/workflows/       镜像构建与发布
-docs/                    README 配图
+docs/                    README 配图、对话记录（docs/对话记录.md）与重启资料
 run.bat / run.sh         本地启动脚本
 ```
+
+## 文档
+
+- [对话记录与重启资料](docs/对话记录.md)：v1.5.0 ~ v1.8.1 的优化过程、上架踩坑、引用文件与后续上手步骤。
 
 ## 许可
 

@@ -1,4 +1,23 @@
 #!/bin/bash
-# 平台生命周期钩子；本应用在该阶段无需额外处理。
+# 安装前检查：确认宿主机有 python3 与可用的 ffmpeg（原生运行，不再使用 Docker 镜像）。
 set -u
+HERE="$(cd "$(dirname "$0")" && pwd)"
+. "${HERE}/common.sh"
+
+PY_BIN="$(find_python3 || true)"
+if [ -z "${PY_BIN}" ]; then
+    user_msg "未找到 python3（需要 Python 3.9+，通常位于 /usr/bin/python3），无法安装摄像头回放台。"
+    exit 1
+fi
+if ! "${PY_BIN}" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 9) else 1)' 2>/dev/null; then
+    ver="$("${PY_BIN}" -c 'import sys; print("%d.%d" % sys.version_info[:2])' 2>/dev/null || echo '未知')"
+    user_msg "Python 版本过低（当前 ${ver}），摄像头回放台需要 Python 3.9 及以上。"
+    exit 1
+fi
+
+FFMPEG_BIN="$(find_ffmpeg || true)"
+if [ -z "${FFMPEG_BIN}" ]; then
+    user_msg "未找到 ffmpeg（飞牛 fnOS 通常内置在 /usr/trim/lib/mediasrv/ffmpeg）。请确认系统完整或安装 ffmpeg 后重试。"
+    exit 1
+fi
 exit 0

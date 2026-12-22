@@ -1,65 +1,244 @@
 #!/bin/bash
-# 飞牛 fnOS 生命周期脚本：容器由本脚本管理（不再依赖 docker-project / compose）。
+# 飞牛 fnOS 生命周期脚本：1.6.0 起以原生 Python 进程运行，不再依赖 Docker / 镜像。
 #
-#   start   解析授权目录并以最新挂载重建（或复用）容器，实现「授权目录 → 容器挂载」自愈
-#   stop    停止容器
+#   start   解析授权目录并以宿主机 python3 启动（或复用 / 配置变化时重启）server.py
+#   stop    停止服务进程
 #   status  运行中返回 0，未运行返回 3
 #
-# 容器参数全部在 cmd/recreate 里拼装：授权目录逐个只读挂到 /nas/0、/nas/1…，
-# 共享目录挂 /videos，缓存挂 /cache，宿主有 /dev/dri 时自动透传核显。
+# 网页文件夹选择器直接读取 fnOS 授权目录的真实宿主路径（共享目录 + 授权目录），
+# 由 CAM_ALLOWED_ROOTS 收口，只读访问；ffmpeg 优先复用飞牛影视内置版本。
 set -u
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
 . "${HERE}/common.sh"
 LOG_FILE="${PKGVAR}/main.log"
 
+is_running() {
+    [ -f "${PID_FILE}" ] || return 1
+    local pid cmd
+    pid="$(tr -d '[:space:]' < "${PID_FILE}" 2>/dev/null || true)"
+    [ -n "${pid}" ] || return 1
+    kill -0 "${pid}" 2>/dev/null || return 1
+    if [ -r "/proc/${pid}/cmdline" ]; then
+        cmd="$(tr '\0' ' ' < "/proc/${pid}/cmdline" 2>/dev/null || true)"
+        case "${cmd}" in
+            *server.py*) return 0 ;;
+            *) return 1 ;;
+        esac
+    fi
+    return 0
+}
+
+port_open() {
+    [ -n "${PY_BIN:-}" ] || return 1
+    "${PY_BIN}" - "${HOST_PORT}" <<'PY' >/dev/null 2>&1
+import socket, sys
+s = socket.socket()
+s.settimeout(0.5)
+try:
+    s.connect(("127.0.0.1", int(sys.argv[1])))
+except OSError:
+    sys.exit(1)
+finally:
+    s.close()
+PY
+}
+
+report_failure() {
+    local reason="$1"
+    log "启动失败: ${reason}"
+    {
+        echo "摄像头回放台启动失败：${reason}"
+        echo "运行身份: $(id -un 2>/dev/null || echo '?') (uid $(id -u 2>/dev/null || echo '?'))"
+        echo "Python: ${PY_BIN:-未找到}"
+        echo "ffmpeg: ${FFMPEG_BIN:-未找到}"
+        echo "应用目录: ${APP_DIR}"
+        echo "数据目录: ${PKGVAR}"
+        echo "监听端口: ${HOST_PORT}"
+        echo ""
+        echo "--- app.log 最后 15 行 ---"
+        tail -n 15 "${APP_LOG}" 2>/dev/null || echo "（暂无输出）"
+    } >>"${TRIM_TEMP_LOGFILE:-/dev/null}" 2>/dev/null
+}
+
+build_roots_and_labels() {
+    ROOT_PATHS=("${SHARE_VIDEOS}")
+    ROOT_LABELS=("应用共享目录")
+    local d base
+    for d in "${MOUNT_DIRS[@]:-}"; do
+        [ -n "${d}" ] || continue
+        base="$(basename "${d}")"
+        [ -n "${base}" ] || base="授权目录"
+        ROOT_PATHS+=("${d}")
+        ROOT_LABELS+=("${base}")
+    done
+    local pairs=() i
+    for i in "${!ROOT_PATHS[@]}"; do
+        pairs+=("${ROOT_PATHS[$i]}" "${ROOT_LABELS[$i]}")
+    done
+    ALLOWED_JSON="$("${PY_BIN}" -c 'import json,sys; print(json.dumps(sys.argv[1:], ensure_ascii=False))' "${ROOT_PATHS[@]}")"
+    LABELS_JSON="$("${PY_BIN}" -c 'import json,sys; a=sys.argv[1:]; print(json.dumps(dict(zip(a[0::2],a[1::2])), ensure_ascii=False))' "${pairs[@]}")"
+}
+
+compute_sig() {
+    local mtime
+    mtime="$(stat -c %Y "${APP_DIR}/server.py" 2>/dev/null || echo 0)"
+    APP_SIG="v3|${TRIM_APPVER:-}|${HOST_PORT}|${CACHE_DIR}|${SHARE_VIDEOS}|${PY_BIN}|${FFMPEG_BIN}|${mtime}|${CAM_ENCODER:-auto}|${CAM_CACHE_MAX_GB:-15}"
+    local p
+    for p in "${ROOT_PATHS[@]}"; do
+        APP_SIG="${APP_SIG}|${p}"
+    done
+}
+
+stop_app() {
+    if is_running; then
+        local pid i=0
+        pid="$(tr -d '[:space:]' < "${PID_FILE}" 2>/dev/null || true)"
+        log "停止服务 pid=${pid}"
+        kill -TERM "${pid}" 2>/dev/null || true
+        while kill -0 "${pid}" 2>/dev/null && [ "${i}" -lt 20 ]; do
+            sleep 0.5
+            i=$((i + 1))
+        done
+        if kill -0 "${pid}" 2>/dev/null; then
+            kill -KILL "${pid}" 2>/dev/null || true
+        fi
+    fi
+    rm -f "${PID_FILE}" 2>/dev/null || true
+    return 0
+}
+
+start_app() {
+    mkdir -p "${PKGVAR}" "${CACHE_DIR}" "${SHARE_VIDEOS}" 2>/dev/null || true
+
+    # 1) 解析并持久化 fnOS 授权目录
+    if [ -x "${HERE}/sync_env" ]; then
+        "${HERE}/sync_env" >/dev/null 2>&1 || log "sync_env 返回非零，继续"
+    fi
+
+    # 2) 运行环境检查
+    PY_BIN="$(find_python3 || true)"
+    if [ -z "${PY_BIN}" ]; then
+        report_failure "未找到 python3（需要 Python 3.9+，通常位于 /usr/bin/python3）"
+        return 1
+    fi
+    if [ ! -f "${APP_DIR}/server.py" ] || [ ! -d "${APP_DIR}/web" ]; then
+        report_failure "应用文件不完整（缺少 ${APP_DIR}/server.py 或 web/），请重新安装"
+        return 1
+    fi
+    FFMPEG_BIN="$(find_ffmpeg || true)"
+    if [ -z "${FFMPEG_BIN}" ]; then
+        report_failure "未找到 ffmpeg（飞牛 fnOS 通常内置在 /usr/trim/lib/mediasrv/ffmpeg；也可用 CAM_FFMPEG 指定路径）"
+        return 1
+    fi
+    FFPROBE_BIN="$(find_ffprobe "${FFMPEG_BIN}" || true)"
+
+    # 3) 授权目录：共享目录 + 「授权目录」，直接使用宿主真实路径，由服务端收口
+    load_mount_dirs
+    if ! build_roots_and_labels; then
+        report_failure "生成授权目录配置失败"
+        return 1
+    fi
+    compute_sig
+
+    # 4) 已在运行：配置和版本没变就直接复用；变化了（授权目录 / 升级）才重启
+    if is_running; then
+        if [ "$(cat "${SIG_FILE}" 2>/dev/null || true)" = "${APP_SIG}" ]; then
+            log "配置未变化，原生服务运行中（pid $(cat "${PID_FILE}" 2>/dev/null)），跳过"
+            return 0
+        fi
+        log "授权目录或版本有变化，重启原生服务"
+        stop_app
+    else
+        rm -f "${PID_FILE}" 2>/dev/null || true
+    fi
+
+    # 5) 清理 1.5.x 遗留容器，避免旧容器继续占用 18765 端口
+    cleanup_legacy_container
+
+    log "启动原生服务: python=${PY_BIN} ffmpeg=${FFMPEG_BIN} ffprobe=${FFPROBE_BIN:-未找到} 端口=${HOST_PORT} 授权目录=${#ROOT_PATHS[@]} 个"
+    if [ -s "${APP_LOG}" ] && [ "$(stat -c %s "${APP_LOG}" 2>/dev/null || echo 0)" -gt 5242880 ]; then
+        mv -f "${APP_LOG}" "${APP_LOG}.1" 2>/dev/null || true
+    fi
+
+    (
+        cd "${APP_DIR}" || exit 1
+        export CAM_ALLOWED_ROOTS="${ALLOWED_JSON}"
+        export CAM_ROOT_LABELS="${LABELS_JSON}"
+        export CAM_ROOT="${SHARE_VIDEOS}"
+        export CAM_CACHE="${CACHE_DIR}"
+        export CAM_FFMPEG="${FFMPEG_BIN}"
+        if [ -n "${FFPROBE_BIN}" ]; then
+            export CAM_FFPROBE="${FFPROBE_BIN}"
+        fi
+        export CAM_CACHE_MAX_GB="${CAM_CACHE_MAX_GB:-15}"
+        export CAM_ENCODER="${CAM_ENCODER:-auto}"
+        export TZ="${TZ:-Asia/Shanghai}"
+        export PYTHONUNBUFFERED=1
+        export PYTHONDONTWRITEBYTECODE=1
+        nohup "${PY_BIN}" "${APP_DIR}/server.py" \
+            --cache "${CACHE_DIR}" \
+            --host 0.0.0.0 \
+            --port "${HOST_PORT}" \
+            --cache-max-gb "${CAM_CACHE_MAX_GB:-15}" \
+            --no-browser >>"${APP_LOG}" 2>&1 </dev/null &
+        echo $! >"${PID_FILE}"
+    )
+
+    local pid i=0 ready=0
+    pid="$(tr -d '[:space:]' < "${PID_FILE}" 2>/dev/null || true)"
+    if [ -z "${pid}" ]; then
+        report_failure "未能记录服务进程 PID"
+        return 1
+    fi
+    while [ "${i}" -lt 40 ]; do
+        sleep 0.5
+        if ! kill -0 "${pid}" 2>/dev/null; then
+            rm -f "${PID_FILE}" 2>/dev/null || true
+            report_failure "服务启动后立即退出（详见 app.log）"
+            return 1
+        fi
+        if port_open; then
+            ready=1
+            break
+        fi
+        i=$((i + 1))
+    done
+    if ! kill -0 "${pid}" 2>/dev/null; then
+        rm -f "${PID_FILE}" 2>/dev/null || true
+        report_failure "服务启动后退出（详见 app.log）"
+        return 1
+    fi
+    if [ "${ready}" = "1" ]; then
+        log "原生服务已启动 pid=${pid} 端口=${HOST_PORT}"
+    else
+        log "原生服务进程已启动 pid=${pid}，端口 ${HOST_PORT} 仍在加载录像索引（详见 app.log）"
+    fi
+    printf '%s' "${APP_SIG}" >"${SIG_FILE}" 2>/dev/null || true
+    return 0
+}
+
 case "${1:-}" in
     start)
-        log "---- main start ----"
-        env | grep '^TRIM_' | sort | while IFS= read -r line; do log "env: ${line}"; done
-        if [ -x "${HERE}/recreate" ]; then
-            # 首次启用时镜像可能还没拉过（几百 MB）。同步拉取会让应用中心一直显示「启用中」，
-            # 这里先确认本地镜像：不存在就交给后台 recreate，立即返回成功，进度写在 recreate.log / pull.log。
-            if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1 \
-               && ! image_present; then
-                if spawn_recreate_bg; then
-                    log "本地缺少镜像 ${IMAGE}，已在后台拉取并启动容器（进度见 pull.log / recreate.log）"
-                    exit 0
-                fi
-            fi
-            if "${HERE}/recreate"; then
-                exit 0
-            fi
-            log "recreate 失败，容器未能启动"
-            {
-                printf '摄像头回放台启动失败（运行身份: %s）\n' "$(id -un 2>/dev/null || echo '?')"
-                printf '应用目录: %s\n数据目录: %s\n共享目录: %s\n镜像: %s\n' \
-                    "${APP_DIR}" "${PKGVAR}" "${SHARE_VIDEOS}" "${IMAGE}"
-                printf '\n--- recreate.log 最后 20 行 ---\n'
-                tail -n 20 "${PKGVAR}/recreate.log" 2>/dev/null || echo "（暂无 recreate.log）"
-            } >>"${TRIM_TEMP_LOGFILE:-/dev/null}" 2>/dev/null
-            exit 1
-        fi
-        log "main start: 找不到 recreate，无法启动容器"
-        user_msg "应用文件不完整：找不到 cmd/recreate，请重新安装应用。"
-        exit 1
+        start_app || exit 1
         ;;
     stop)
         log "---- main stop ----"
-        if command -v docker >/dev/null 2>&1; then
-            docker stop -t 10 "${CONTAINER_NAME}" >>"${LOG_FILE}" 2>&1 || true
-        fi
-        exit 0
+        stop_app || exit 1
+        ;;
+    restart)
+        log "---- main restart ----"
+        stop_app
+        start_app || exit 1
         ;;
     status)
-        if command -v docker >/dev/null 2>&1 \
-           && [ "$(docker inspect -f '{{.State.Running}}' "${CONTAINER_NAME}" 2>/dev/null || true)" = "true" ]; then
+        if is_running; then
             exit 0
         fi
         exit 3
         ;;
     *)
-        echo "usage: $0 {start|stop|status}" >&2
+        echo "usage: $0 {start|stop|restart|status}" >&2
         exit 1
         ;;
 esac

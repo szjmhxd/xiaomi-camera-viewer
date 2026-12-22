@@ -1,6 +1,7 @@
 #!/bin/bash
 # 升级前置钩子：
-#   1. 停掉旧容器（1.4.x 可能是 compose 容器，名字相同，直接 docker rm -f）
+#   1. 停掉旧版遗留的 Docker 容器（1.4.x / 1.5.x 可能是 compose 或自管理容器，名字相同），
+#      否则旧容器仍占用 18765 端口；原生服务由 main start 启动
 #   2. 把旧版本里的授权目录（.env NAS_DIR / nas_dir.list / 旧 compose 的 /nas/N 挂载行）
 #      收进 authorized_paths.list，升级后不需要重新授权
 set -u
@@ -10,9 +11,7 @@ LOG_FILE="${PKGVAR}/upgrade_init.log"
 mkdir -p "${PKGVAR}" 2>/dev/null || true
 
 log "---- upgrade_init ----"
-if command -v docker >/dev/null 2>&1; then
-    docker rm -f "${CONTAINER_NAME}" >>"${LOG_FILE}" 2>&1 || true
-fi
+cleanup_legacy_container
 
 if [ ! -s "${AUTH_FILE}" ]; then
     found=""

@@ -41,7 +41,7 @@ from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-VERSION = "1.5.2"
+VERSION = "1.6.0"
 
 # 米家 SD 卡文件名：<当天小时>H? 实际为 <分钟内分钟>M<秒>S_<unix 起始时间戳>.mp4
 NAME_RE = re.compile(r"^(\d{1,3})M(\d{1,2})S_(\d{9,11})\.mp4$", re.I)
@@ -58,21 +58,45 @@ CREATE_NO_WINDOW = 0x08000000 if os.name == "nt" else 0
 # 基础工具
 # --------------------------------------------------------------------------
 
+FFMPEG_CANDIDATES = (
+    "/usr/trim/lib/mediasrv/ffmpeg",
+    "/usr/trim/bin/ffmpeg",
+    "/usr/bin/ffmpeg",
+    "/usr/local/bin/ffmpeg",
+    "/opt/ffmpeg/bin/ffmpeg",
+)
+FFPROBE_CANDIDATES = (
+    "/usr/trim/lib/mediasrv/ffprobe",
+    "/usr/trim/bin/ffprobe",
+    "/usr/bin/ffprobe",
+    "/usr/local/bin/ffprobe",
+    "/opt/ffmpeg/bin/ffprobe",
+)
+
+
+def _executable_file(path) -> bool:
+    try:
+        p = Path(path)
+        return p.is_file() and (os.name == "nt" or os.access(p, os.X_OK))
+    except OSError:
+        return False
+
+
 def which(name: str) -> str | None:
-    # 显式指定 ffmpeg / ffprobe（飞牛 fnOS 内置运行、或自定义安装位置）
+    # 显式指定 ffmpeg / ffprobe（飞牛 fnOS 原生运行、或自定义安装位置）
     env_keys = {
         "ffmpeg": ("CAM_FFMPEG", "PM_FFMPEG"),
         "ffprobe": ("CAM_FFPROBE", "PM_FFPROBE"),
     }.get(name, ())
     for key in env_keys:
         configured = os.environ.get(key, "").strip()
-        if configured and Path(configured).is_file():
+        if configured and _executable_file(configured):
             return configured
     if name == "ffprobe":
         ffmpeg_env = (os.environ.get("CAM_FFMPEG") or os.environ.get("PM_FFMPEG") or "").strip()
         if ffmpeg_env:
             sibling = Path(ffmpeg_env).with_name("ffprobe.exe" if os.name == "nt" else "ffprobe")
-            if sibling.is_file():
+            if _executable_file(sibling):
                 return str(sibling)
     p = shutil.which(name)
     if p:
@@ -82,6 +106,18 @@ def which(name: str) -> str | None:
             p = shutil.which(cand)
             if p:
                 return p
+    # 飞牛 fnOS：影视服务内置 ffmpeg，通常不在 PATH；原生 fpk 运行时直接复用
+    candidates = FFMPEG_CANDIDATES if name == "ffmpeg" else FFPROBE_CANDIDATES
+    for cand in candidates:
+        if _executable_file(cand):
+            return cand
+    # ffprobe 不在同目录 / PATH 时，再试着找 ffmpeg 同目录的 ffprobe
+    if name == "ffprobe":
+        ffmpeg_path = which("ffmpeg")
+        if ffmpeg_path:
+            sibling = Path(ffmpeg_path).with_name("ffprobe.exe" if os.name == "nt" else "ffprobe")
+            if _executable_file(sibling):
+                return str(sibling)
     # 打包成 exe 后：允许把 ffmpeg.exe / ffprobe.exe 放在程序同目录
     if getattr(sys, "frozen", False):
         for cand in (f"{name}.exe", name):
@@ -108,8 +144,9 @@ def split_allowed_paths(raw: str) -> list[str]:
             if isinstance(parsed, list):
                 out: list[str] = []
                 for item in parsed:
-                    if isinstance(item, str):
-                        out.extend(split_allowed_paths(item))
+                    # JSON 数组里每一项就是完整路径，不再按逗号 / 分号拆分
+                    if isinstance(item, str) and item.strip():
+                        out.append(item.strip())
                 return out
         except ValueError:
             pass

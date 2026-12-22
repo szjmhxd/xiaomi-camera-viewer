@@ -1,26 +1,16 @@
 #!/bin/bash
-# 升级完成：补目录、修正权限，用新镜像与已保存的授权目录重建容器。
+# 升级完成：用新版本代码与已保存的授权目录重启原生 Python 服务。
 set -u
 HERE="$(cd "$(dirname "$0")" && pwd)"
 . "${HERE}/common.sh"
 LOG_FILE="${PKGVAR}/upgrade_callback.log"
-mkdir -p "${PKGVAR}" "${CACHE_DIR}" 2>/dev/null || true
+mkdir -p "${PKGVAR}" "${CACHE_DIR}" "${SHARE_VIDEOS}" 2>/dev/null || true
 chmod 755 "${PKGVAR}" 2>/dev/null || true
 
 log "---- upgrade_callback (${TRIM_OLD_APPVER:-?} -> ${TRIM_APPVER:-?}) ----"
-if [ -n "${TRIM_UID:-}" ] && [ -n "${TRIM_GID:-}" ]; then
-    chown -R "${TRIM_UID}:${TRIM_GID}" "${CACHE_DIR}" 2>/dev/null || true
-fi
-
-if [ -x "${HERE}/recreate" ]; then
-    if image_present; then
-        "${HERE}/recreate" || log "upgrade_callback: recreate 返回非零（详情见 recreate.log）"
-    else
-        if spawn_recreate_bg; then
-            log "本地缺少镜像 ${IMAGE}，已转入后台拉取并启动容器"
-        else
-            log "无法启动后台 recreate"
-        fi
+if [ -x "${HERE}/main" ]; then
+    if ! "${HERE}/main" start; then
+        log "upgrade_callback: 启动失败（详见 main.log / app.log），应用中心启动时会再次尝试"
     fi
 fi
 exit 0

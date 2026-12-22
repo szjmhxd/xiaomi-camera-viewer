@@ -32,6 +32,20 @@ class AllowedPathsTest(unittest.TestCase):
             ["/vol1/a", "/vol2/b", "/vol3/c"],
         )
 
+    def test_split_json_array_keeps_special_paths(self):
+        # 原生 fnOS 模式下授权目录是真实宿主路径，JSON 数组里每项保持完整，不按逗号 / 冒号拆
+        self.assertEqual(
+            server.split_allowed_paths('["/vol4/1000/摄像头,旧", "/vol2/a:b"]'),
+            ["/vol4/1000/摄像头,旧", "/vol2/a:b"],
+        )
+
+    def test_which_prefers_cam_ffmpeg_env(self):
+        with tempfile.TemporaryDirectory() as td:
+            fake = Path(td) / ("ffmpeg.exe" if os.name == "nt" else "ffmpeg")
+            fake.write_text("", encoding="utf-8")
+            with mock.patch.dict(os.environ, {"CAM_FFMPEG": str(fake)}, clear=False):
+                self.assertEqual(server.which("ffmpeg"), str(fake))
+
     def test_labels_json_and_lines(self):
         self.assertEqual(
             server.root_labels(),

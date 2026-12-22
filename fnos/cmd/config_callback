@@ -1,7 +1,7 @@
 #!/bin/bash
 # 授权目录变更：用户在「应用设置 → 可访问文件 / 授权目录」勾选后平台会调到这里。
-# 统一走 recreate：解析新的 TRIM_DATA_ACCESSIBLE_PATHS → 更新 authorized_paths.list
-# → 配置有变化时重建容器让挂载生效；配置没变则跳过，尽量不打断正在播放的页面。
+# main start 会先 sync_env 解析新的 TRIM_DATA_ACCESSIBLE_PATHS 并更新 authorized_paths.list，
+# 配置签名变化时自动重启原生服务让新授权目录生效；配置没变则跳过，不打断正在播放的页面。
 set -u
 HERE="$(cd "$(dirname "$0")" && pwd)"
 . "${HERE}/common.sh"
@@ -9,15 +9,9 @@ LOG_FILE="${PKGVAR}/config_callback.log"
 mkdir -p "${PKGVAR}" 2>/dev/null || true
 
 log "---- config_callback 被调用 ----"
-env | grep '^TRIM_' | sort | while IFS= read -r line; do log "env: ${line}"; done
-
-if [ -x "${HERE}/recreate" ]; then
-    if image_present; then
-        "${HERE}/recreate" || log "config_callback: recreate 返回非零（详情见 recreate.log）"
-    elif spawn_recreate_bg; then
-        log "config_callback: 本地缺少镜像 ${IMAGE}，已转入后台拉取并启动容器"
-    fi
+if [ -x "${HERE}/main" ]; then
+    "${HERE}/main" start || log "config_callback: main start 返回非零（详见 main.log / app.log）"
 else
-    log "config_callback: 找不到 recreate，跳过"
+    log "config_callback: 找不到 cmd/main，跳过"
 fi
 exit 0

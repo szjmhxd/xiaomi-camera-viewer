@@ -5,7 +5,8 @@
 #   - 不同 fnOS 版本可能是冒号 / 分号 / 逗号 / 换行分隔，也可能是 JSON 数组
 #   - 变量为空表示用户清空了全部授权（应当覆盖旧值）
 #   - 变量未下发（升级 / 开机自启等时机）时沿用上次持久化的 authorized_paths.list
-# 解析结果写入 ${PKGVAR}/authorized_paths.list，由 recreate 重新挂载容器。
+# 解析结果写入 ${PKGVAR}/authorized_paths.list，由 main start 组装 CAM_ALLOWED_ROOTS，
+# 原生服务重启后即可在网页文件夹选择器里看到新授权的宿主目录。
 set -u
 HERE="$(cd "$(dirname "$0")" && pwd)"
 . "${HERE}/common.sh"
@@ -82,11 +83,11 @@ else
     log "没有授权目录记录（用户尚未授权任何文件夹）"
 fi
 
-# 打印当前生效的挂载目录，便于排查
+# 打印当前生效的授权目录，便于排查
 load_mount_dirs
 if [ "${#MOUNT_DIRS[@]}" -gt 0 ]; then
-    log "当前可挂载授权目录: ${MOUNT_DIRS[*]}"
+    log "当前生效的授权目录: ${MOUNT_DIRS[*]}"
 else
-    log "当前没有存在且可挂载的授权目录，容器仅挂载应用共享目录 /videos"
+    log "当前没有存在且可用的授权目录，仅使用应用共享目录 ${SHARE_VIDEOS}"
 fi
 exit 0

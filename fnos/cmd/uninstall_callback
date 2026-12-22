@@ -1,10 +1,11 @@
 #!/bin/bash
-# 卸载：移走本应用容器；录像在共享目录 / 授权目录里原地保留，缓存和配置由系统按卸载选项处理。
+# 卸载：停止原生服务；录像在共享目录 / 授权目录里原地保留，缓存和配置由系统按卸载选项处理。
 set -u
 HERE="$(cd "$(dirname "$0")" && pwd)"
 . "${HERE}/common.sh"
 LOG_FILE="${PKGVAR}/uninstall.log"
-if command -v docker >/dev/null 2>&1; then
-    docker rm -f "${CONTAINER_NAME}" >>"${LOG_FILE}" 2>&1 || true
+if [ -x "${HERE}/main" ]; then
+    "${HERE}/main" stop >>"${LOG_FILE}" 2>&1 || true
 fi
+cleanup_legacy_container
 exit 0

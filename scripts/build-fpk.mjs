@@ -4,16 +4,19 @@
  *
  * fpk 本质是一个 tar.gz：
  *   manifest      key=value 清单（含 app.tgz 的 md5、版本号、平台）
- *   app.tgz       应用载荷（解压到 TRIM_APPDEST）：ui/、config/、image（Docker 镜像 tag）
+ *   app.tgz       应用载荷（解压到 TRIM_APPDEST）：server.py、web/、ui/、config/
  *   cmd/          生命周期脚本（main / recreate / sync_env / 各回调）
  *   config/       privilege / resource
  *   wizard/       安装向导
  *   ICON.PNG / ICON_256.PNG
  *
+ * 1.6.0 起为原生代码运行：fpk 直接携带 Python 服务端与网页前端，宿主机 python3 启动，
+ * 不再写入 Docker 镜像 tag、不再依赖镜像拉取。
+ *
  * 与旧版 fnos/build.sh（依赖 fnpack + python3）相比：
  *   - 不依赖 fnpack，不需要签名证书，任何平台都能打包
  *   - 自动校验 cmd/、wizard/ 脚本必须是 LF 换行（避免 fnOS 上报 /bin/bash^M）
- *   - manifest 的 version / platform / checksum 自动同步，app.tgz 内 image 自动写入镜像 tag
+ *   - manifest 的 version / platform / checksum 自动同步
  *   - 同一版本支持 all / x86 / arm / both 平台参数，并输出 SHA256SUMS.txt
  *
  * 用法：
@@ -21,9 +24,7 @@
  *   node scripts/build-fpk.mjs --platform x86  # x86 专用包
  *   node scripts/build-fpk.mjs --platform arm
  *   node scripts/build-fpk.mjs --platform both # 同时产出 x86 / arm
- *   node scripts/build-fpk.mjs --version 1.5.1
- *   node scripts/build-fpk.mjs --image-tag 1.4.0   # fpk 升级但复用已构建的镜像
- *   IMAGE_REPO=ghcr.io/you/xiaomi-camera-viewer node scripts/build-fpk.mjs
+ *   node scripts/build-fpk.mjs --version 1.6.0
  */
 import fs from 'node:fs';
 import path from 'node:path';
@@ -57,9 +58,6 @@ if (!/^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$/.test(versionArg)) {
   process.exit(1);
 }
 const platformArg = arg('platform', 'all');
-const imageRepo = arg('image-repo', process.env.IMAGE_REPO || 'ghcr.io/szjmhxd/xiaomi-camera-viewer');
-const imageTag = arg('image-tag', process.env.IMAGE_TAG || versionArg);
-const IMAGE = `${imageRepo}:${imageTag}`;
 
 /* ---------- 极简 tar 写入（ustar），Windows 也可构建 ---------- */
 function octal(value, width) {
@@ -184,7 +182,7 @@ function checkPayloadConfig() {
   try {
     const parsed = JSON.parse(fs.readFileSync(resource, 'utf8'));
     if (parsed['docker-project']) {
-      console.error('[build-fpk] fnos/config/resource 仍声明了 docker-project；1.5+ 改由 cmd/main 自管理容器，请移除该段。');
+      console.error('[build-fpk] fnos/config/resource 仍声明了 docker-project；1.6+ 为原生 Python 运行，请移除该段。');
       process.exit(1);
     }
   } catch (e) {
@@ -198,8 +196,9 @@ function buildAppTgz(appDir, version) {
   copyDir(path.join(FPK_DIR, 'app', 'ui'), path.join(appDir, 'ui'));
   // 应用配置（与旧 fnpack 产物保持一致，一并放进 app.tgz）
   copyDir(path.join(FPK_DIR, 'config'), path.join(appDir, 'config'));
-  // cmd/recreate 读取该文件获取镜像 tag，避免 manifest 与实际镜像漂移
-  fs.writeFileSync(path.join(appDir, 'image'), `${IMAGE}\n`, 'utf8');
+  // 原生代码：服务端 + 网页前端，宿主机 python3 直接运行（不再需要 Docker 镜像）
+  fs.copyFileSync(path.join(ROOT, 'server.py'), path.join(appDir, 'server.py'));
+  copyDir(path.join(ROOT, 'web'), path.join(appDir, 'web'));
   return tarGz(appDir);
 }
 
@@ -229,6 +228,9 @@ function buildOne(platform, version) {
     ['ICON_256.PNG'],
   ]) {
     assertFile(path.join(FPK_DIR, ...req));
+  }
+  for (const req of [['server.py'], ['web', 'index.html'], ['web', 'app.js'], ['web', 'style.css']]) {
+    assertFile(path.join(ROOT, ...req));
   }
 
   const appTgz = buildAppTgz(appDir, version);
@@ -269,7 +271,7 @@ function buildOne(platform, version) {
   console.log(`[build-fpk] ${fpkName}  ${(size / 1024).toFixed(1)} KB`);
   console.log(`[build-fpk]   app.tgz md5 = ${checksum}`);
   console.log(`[build-fpk]   fpk sha256 = ${sha256}`);
-  console.log(`[build-fpk]   平台=${platform}  版本=${version}  镜像=${IMAGE}`);
+  console.log(`[build-fpk]   平台=${platform}  版本=${version}  运行方式=原生 Python（python3 直接运行，无需 Docker）`);
   return { outFile, name: fpkName, sha256 };
 }
 

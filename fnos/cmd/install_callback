@@ -1,34 +1,18 @@
 #!/bin/bash
-# 安装完成：准备应用数据目录、解析授权目录并拉起容器——首次安装不需要任何手动命令。
+# 安装完成：准备应用数据目录、解析授权目录并拉起原生服务——首次安装不需要任何手动命令。
 set -u
 HERE="$(cd "$(dirname "$0")" && pwd)"
 . "${HERE}/common.sh"
 LOG_FILE="${PKGVAR}/install_callback.log"
-mkdir -p "${PKGVAR}" "${CACHE_DIR}" 2>/dev/null || true
+mkdir -p "${PKGVAR}" "${CACHE_DIR}" "${SHARE_VIDEOS}" 2>/dev/null || true
 chmod 755 "${PKGVAR}" 2>/dev/null || true
 
 log "---- install_callback (v${TRIM_APPVER:-unknown}) ----"
-if [ -n "${TRIM_UID:-}" ] && [ -n "${TRIM_GID:-}" ]; then
-    chown -R "${TRIM_UID}:${TRIM_GID}" "${PKGVAR}" 2>/dev/null || true
-fi
-
-if [ -x "${HERE}/recreate" ]; then
-    if image_present; then
-        if ! "${HERE}/recreate"; then
-            log "install_callback: 容器首次启动失败（详情见 recreate.log），应用中心启动时会再次尝试"
-        fi
-    else
-        # 首次安装通常还没有本地镜像：后台拉取并启动，避免安装弹窗长时间停在「安装中」
-        if spawn_recreate_bg; then
-            log "本地缺少镜像 ${IMAGE}，已转入后台拉取并启动容器"
-        else
-            log "无法启动后台 recreate"
-        fi
+if [ -x "${HERE}/main" ]; then
+    if ! "${HERE}/main" start; then
+        log "install_callback: 首次启动失败（详见 main.log / app.log），应用中心启动时会再次尝试"
     fi
-fi
-
-if ! command -v docker >/dev/null 2>&1; then
-    log "提示：未检测到 docker 命令，应用可能启动失败。请在飞牛「Docker」中确认服务已开启。"
-    user_msg "未检测到 docker 命令，请确认飞牛 Docker 服务已开启。"
+else
+    log "install_callback: 找不到 cmd/main，跳过首次启动"
 fi
 exit 0

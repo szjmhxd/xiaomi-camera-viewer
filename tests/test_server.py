@@ -192,5 +192,33 @@ class AppRestrictionTest(unittest.TestCase):
                 self.assertEqual(app.status()["recent"], [str(allowed)])
 
 
+class CacheValidationTest(unittest.TestCase):
+    @staticmethod
+    def _box(typ: bytes, payload: bytes) -> bytes:
+        return (len(payload) + 8).to_bytes(4, "big") + typ + payload
+
+    def test_accepts_complete_faststart_mp4(self):
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "ok.mp4"
+            data = (self._box(b"ftyp", b"isom" + b"\0" * 16)
+                    + self._box(b"moov", b"\0" * 64)
+                    + self._box(b"mdat", b"\0" * 5000))
+            p.write_bytes(data)
+            self.assertTrue(server.mp4_cache_valid(p))
+
+    def test_rejects_missing_moov_and_truncated_mdat(self):
+        with tempfile.TemporaryDirectory() as td:
+            no_moov = Path(td) / "no_moov.mp4"
+            no_moov.write_bytes(self._box(b"ftyp", b"isom" + b"\0" * 16)
+                                + self._box(b"mdat", b"\0" * 5000))
+            self.assertFalse(server.mp4_cache_valid(no_moov))
+            truncated = Path(td) / "truncated.mp4"
+            truncated.write_bytes(self._box(b"ftyp", b"isom" + b"\0" * 16)
+                                  + self._box(b"moov", b"\0" * 64)
+                                  + (9000).to_bytes(4, "big") + b"mdat" + b"\0" * 100)
+            self.assertFalse(server.mp4_cache_valid(truncated))
+            self.assertFalse(server.mp4_cache_valid(Path(td) / "missing.mp4"))
+
+
 if __name__ == "__main__":
     unittest.main()

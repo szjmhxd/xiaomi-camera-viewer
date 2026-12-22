@@ -41,7 +41,7 @@ from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-VERSION = "1.7.0"
+VERSION = "1.7.1"
 
 # 米家 SD 卡文件名：<当天小时>H? 实际为 <分钟内分钟>M<秒>S_<unix 起始时间戳>.mp4
 NAME_RE = re.compile(r"^(\d{1,3})M(\d{1,2})S_(\d{9,11})\.mp4$", re.I)
@@ -753,6 +753,46 @@ ENCODER_LABELS = {
 ENCODER_HW_ORDER = ("nvenc", "qsv", "vaapi")
 
 
+def mp4_cache_valid(path) -> bool:
+    """快速校验缓存 MP4 的顶层 box 是否完整（必须含 ftyp / moov / mdat）。
+
+    只按 box 头跳读，不解析内容，扫描几百个片段也几乎无开销；
+    用来识别被中断或转码异常留下的缺少 moov 的损坏缓存。
+    """
+    try:
+        size = os.path.getsize(path)
+        if size <= 4096:
+            return False
+        seen_ftyp = seen_moov = seen_mdat = False
+        with open(path, "rb") as f:
+            off = 0
+            while off + 8 <= size:
+                f.seek(off)
+                hdr = f.read(16)
+                if len(hdr) < 8:
+                    return False
+                box_size = int.from_bytes(hdr[0:4], "big")
+                typ = hdr[4:8]
+                if box_size == 1:
+                    if len(hdr) < 16:
+                        return False
+                    box_size = int.from_bytes(hdr[8:16], "big")
+                elif box_size == 0:
+                    box_size = size - off
+                if box_size < 8 or off + box_size > size:
+                    return False
+                if typ == b"ftyp":
+                    seen_ftyp = True
+                elif typ == b"moov":
+                    seen_moov = True
+                elif typ == b"mdat":
+                    seen_mdat = True
+                off += box_size
+        return off == size and seen_ftyp and seen_moov and seen_mdat
+    except (OSError, ValueError):
+        return False
+
+
 class Encoder:
     def __init__(self, cache_dir: Path, height=720, fps=15, crf=26, max_gb=20.0,
                  mode="auto", hwdecode=None):
@@ -945,11 +985,7 @@ class Encoder:
         return self.tdir / (h + ".jpg")
 
     def is_cached(self, sid: str) -> bool:
-        p = self.video_path(sid)
-        try:
-            return p.is_file() and p.stat().st_size > 4096
-        except OSError:
-            return False
+        return mp4_cache_valid(self.video_path(sid))
 
     # -- 命令 -------------------------------------------------------------
     def ffmpeg_head(self, mode: str | None = None) -> list[str]:
@@ -1086,13 +1122,14 @@ class Encoder:
                 except (OSError, subprocess.SubprocessError):
                     tmp.unlink(missing_ok=True)
                     continue
-                if r.returncode == 0 and tmp.is_file() and tmp.stat().st_size >= 4096:
+                if r.returncode == 0 and mp4_cache_valid(tmp):
                     try:
                         tmp.replace(out)
                         self.enforce_limit()
                         return out
                     except OSError:
                         pass
+                # 转码/封装不完整（如硬件解码产出缺少 moov）时丢弃并尝试下一种解码方式
                 tmp.unlink(missing_ok=True)
             return None
 

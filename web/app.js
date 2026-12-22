@@ -57,6 +57,8 @@
     origin: 0,        // 当前 src 的第 0 秒对应片段内偏移
     mode: "stream",   // stream | file
     playing: false,
+    wantPlay: false,  // 最近一次操作是否希望播放（媒体出错回退时沿用）
+    req: { i: -1, off: 0 },  // 最近一次请求的片段与片段内偏移
     rate: 1,
     retries: 0,
     blocks: [],
@@ -442,6 +444,7 @@
     T = Math.max(0, Math.min(DAY - 1, T));
     S.gapPos = T;
     S.tlPos = T;
+    S.wantPlay = false;
     previewAt(T);
     if (S.playing) {
       try { el.video.pause(); } catch (_) {}
@@ -525,6 +528,8 @@
     off = Math.max(0, Math.min(off || 0, Math.max(0, seg.t - 0.3)));
     S.gapPos = null;
     S.tlPos = seg.s + off;
+    S.req = { i, off };
+    S.wantPlay = !!autoplay;
 
     // 只定位、不播放：不请求 /api/stream，避免为了显示一帧就启动一次转码
     if (!autoplay) {
@@ -580,10 +585,9 @@
     if (cached) {
       el.video.src = `/api/media?id=${id}`;
       const onMeta = () => {
-        el.video.removeEventListener("loadedmetadata", onMeta);
         try { el.video.currentTime = off; } catch (_) {}
       };
-      el.video.addEventListener("loadedmetadata", onMeta);
+      el.video.addEventListener("loadedmetadata", onMeta, { once: true });
       el.video.load();
     } else {
       el.video.src = `/api/stream?id=${id}&ss=${off.toFixed(2)}`;
@@ -594,7 +598,9 @@
     el.video.playbackRate = S.rate;
     if (autoplay) {
       S.playing = true;
-      el.video.play().catch(() => {
+      el.video.play().catch((err) => {
+        // 媒体自身加载失败时交给 error 事件统一回退，不误报“浏览器拦截”
+        if (el.video.error || err?.name === "NotSupportedError") return;
         S.playing = false;
         updatePlayBtn();
         idleHint("浏览器拦截了自动播放，点 ▶ 开始");
@@ -672,10 +678,26 @@
       startSeg(p.i, p.off, true);
       return;
     }
+    if (el.video.error) {
+      // 上一次媒体加载失败：直接按目标位置重试（缓存文件会切换为实时转码）
+      const seg = S.segs[S.idx];
+      if (seg) {
+        if (S.mode === "file") seg.cached = false;
+        S.retries = 0;
+        S.pending = null;
+        startSeg(S.idx, S.req.i === S.idx ? S.req.off : 0, true);
+        return;
+      }
+    }
     if (el.video.paused) {
+      S.wantPlay = true;
       el.video.play().then(() => { S.playing = true; updatePlayBtn(); })
-        .catch(() => toast("浏览器阻止了播放，点一下画面", 2500));
+        .catch((err) => {
+          if (el.video.error || err?.name === "NotSupportedError") return;
+          idleHint("浏览器阻止了播放，点一下画面");
+        });
     } else {
+      S.wantPlay = false;
       el.video.pause();
     }
   }
@@ -1531,22 +1553,26 @@
     v.addEventListener("error", () => {
       if (!v.currentSrc) return;
       const seg = S.segs[S.idx];
-      if (seg && S.retries < 1 && S.mode === "file") {
-        seg.cached = false;      // 缓存文件有问题，回退实时转码重试一次
+      if (!seg) return;
+      if (S.retries < 1 && S.mode === "file") {
+        // 缓存文件损坏或无法解复用（例如缺少 moov），失效该缓存并回退实时转码
+        seg.cached = false;
         S.retries++;
-        return startSeg(S.idx, 0, S.playing);
+        const off = S.req.i === S.idx ? S.req.off : 0;
+        return startSeg(S.idx, off, S.wantPlay);
       }
       if (S.idx + 1 < S.segs.length) {
         S.retries = 0;
         toast("片段无法播放，跳到下一段", 1500);
-        startSeg(S.idx + 1, 0, S.playing);
+        startSeg(S.idx + 1, 0, S.wantPlay);
       } else {
         el.msgSpin.classList.add("off");
         el.msgText.textContent = "该片段无法播放";
+        if (S.idx === 0) S.retries = 0;
       }
     });
 
-    v.addEventListener("ended", () => { S.playing = false; updatePlayBtn(); });
+    v.addEventListener("ended", () => { S.playing = false; S.wantPlay = false; updatePlayBtn(); });
   }
 
   function applyRate(r) {

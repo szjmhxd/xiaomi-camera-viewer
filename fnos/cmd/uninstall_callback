@@ -1,4 +1,10 @@
 #!/bin/bash
-# 卸载：录像在应用共享目录里，缓存和应用数据由系统按用户选择处理，这里不做删除。
+# 卸载：移走本应用容器；录像在共享目录 / 授权目录里原地保留，缓存和配置由系统按卸载选项处理。
 set -u
+HERE="$(cd "$(dirname "$0")" && pwd)"
+. "${HERE}/common.sh"
+LOG_FILE="${PKGVAR}/uninstall.log"
+if command -v docker >/dev/null 2>&1; then
+    docker rm -f "${CONTAINER_NAME}" >>"${LOG_FILE}" 2>&1 || true
+fi
 exit 0

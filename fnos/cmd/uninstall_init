@@ -1,4 +1,10 @@
 #!/bin/bash
-# 平台生命周期钩子；本应用在该阶段无需额外处理。
+# 卸载前：停止并移除本应用容器，避免遗留进程占用 18765 端口。
 set -u
+HERE="$(cd "$(dirname "$0")" && pwd)"
+. "${HERE}/common.sh"
+LOG_FILE="${PKGVAR}/uninstall.log"
+if command -v docker >/dev/null 2>&1; then
+    docker rm -f "${CONTAINER_NAME}" >>"${LOG_FILE}" 2>&1 || true
+fi
 exit 0

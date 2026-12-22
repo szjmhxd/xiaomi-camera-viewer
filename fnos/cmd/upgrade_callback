@@ -1,16 +1,18 @@
 #!/bin/bash
-# 升级完成：新包里的 compose 是模板，把持久化的授权目录写回 .env 并重建容器。
-# upgrade_init 已在升级前把旧挂载/旧 .env 收进 nas_dir.list，这里恢复并生效。
+# 升级完成：补目录、修正权限，用新镜像与已保存的授权目录重建容器。
 set -u
-
 HERE="$(cd "$(dirname "$0")" && pwd)"
+. "${HERE}/common.sh"
+LOG_FILE="${PKGVAR}/upgrade_callback.log"
+mkdir -p "${PKGVAR}" "${CACHE_DIR}" 2>/dev/null || true
+chmod 755 "${PKGVAR}" 2>/dev/null || true
+
+log "---- upgrade_callback (${TRIM_OLD_APPVER:-?} -> ${TRIM_APPVER:-?}) ----"
+if [ -n "${TRIM_UID:-}" ] && [ -n "${TRIM_GID:-}" ]; then
+    chown -R "${TRIM_UID}:${TRIM_GID}" "${CACHE_DIR}" 2>/dev/null || true
+fi
+
 if [ -x "${HERE}/recreate" ]; then
-    "${HERE}/recreate"
+    "${HERE}/recreate" || log "upgrade_callback: recreate 返回非零（详情见 recreate.log）"
 fi
-
-VAR="${TRIM_PKGVAR:-}"
-if [ -n "$VAR" ] && [ -n "${TRIM_UID:-}" ] && [ -n "${TRIM_GID:-}" ]; then
-    chown -R "${TRIM_UID}:${TRIM_GID}" "${VAR}/cache" 2>/dev/null || true
-fi
-
 exit 0

@@ -1,65 +1,151 @@
 #!/bin/bash
-# 统一的「授权目录 → .env → 重建容器」动作。
-#   1. 调 sync_env：把 TRIM_DATA_ACCESSIBLE_PATHS 写成 compose 同目录 .env 的 NAS_DIR
-#   2. docker compose up -d --force-recreate：让新挂载立刻生效
-# install / upgrade / config 回调和 main start 都走这里，行为一致。
-# 任一步失败只记日志、绝不让安装或启动失败——容器由应用中心托管，
-# 最坏情况是到应用中心重启一次应用。
+# 统一的「授权目录 → 动态挂载 → 容器」动作。
+#   1. sync_env：解析并持久化 TRIM_DATA_ACCESSIBLE_PATHS（多格式兼容）
+#   2. 根据授权目录列表拼出 docker run 参数：每个授权目录只读挂载到 /nas/0、/nas/1…
+#      共享目录固定挂 /videos，缓存挂 /cache
+#   3. 配置（镜像 / 挂载列表 / 目录标签）没变且容器在跑时直接跳过；变了才重建
+# 安装、升级、配置回调、应用启动都走这里，无需手写 compose，也不要求命令行。
 set -u
 
-APPNAME="${TRIM_APPNAME:-xiaomi-cam-viewer}"
-PKGVAR="${TRIM_PKGVAR:-/usr/local/apps/@appdata/${APPNAME}}"
-PLOG="${PKGVAR}/recreate.log"
 HERE="$(cd "$(dirname "$0")" && pwd)"
-mkdir -p "$PKGVAR" 2>/dev/null || true
-log() {
-    printf '%s %s\n' "$(date '+%F %T')" "$*" >>"$PLOG" 2>/dev/null || true
-    [ -n "${TRIM_TEMP_LOGFILE:-}" ] && printf '%s\n' "$*" >>"$TRIM_TEMP_LOGFILE" 2>/dev/null || true
-    return 0
-}
+. "${HERE}/common.sh"
+LOG_FILE="${PKGVAR}/recreate.log"
 
 log "---- recreate 开始 ----"
 
-# 1) 授权目录 → .env
+# 1) 解析并持久化授权目录
 if [ -x "${HERE}/sync_env" ]; then
     "${HERE}/sync_env" || log "sync_env 返回非零，继续"
-fi
-
-# 2) 定位 compose 项目目录（与 sync_env 同款查找顺序）
-DIR="${TRIM_COMPOSE_DIR:-}"
-if [ -z "$DIR" ]; then
-    for cand in "/vol1/@appcenter/${APPNAME}/docker" \
-                "/var/apps/${APPNAME}/docker" \
-                "/var/apps/${APPNAME}/app/docker"; do
-        if [ -f "${cand}/docker-compose.yaml" ]; then
-            DIR="$cand"
-            break
-        fi
-    done
-fi
-if [ -z "$DIR" ]; then
-    C="$(find "/vol1/@appcenter/${APPNAME}" "/var/apps/${APPNAME}" \
-          -name 'docker-compose.y*ml' -type f 2>/dev/null | head -1)"
-    [ -n "$C" ] && DIR="$(dirname "$C")"
-fi
-
-if [ -z "$DIR" ] || [ ! -f "${DIR}/docker-compose.yaml" ]; then
-    log "找不到 docker-compose.yaml，跳过容器重建"
-    exit 0
-fi
-
-if ! command -v docker >/dev/null 2>&1; then
-    log "环境里没有 docker 命令，跳过容器重建（.env 已写好，应用中心启动容器时会带上）"
-    exit 0
-fi
-
-# force-recreate：不依赖各版本 compose 的配置漂移检测，.env 有任何变化都保证生效。
-# 用 -p 显式项目名，和应用中心托管的是同一个 compose 项目，不会起第二个容器。
-log "compose 目录: ${DIR}，开始重建容器"
-if docker compose -p "$APPNAME" -f "${DIR}/docker-compose.yaml" up -d --force-recreate --remove-orphans >>"$PLOG" 2>&1; then
-    log "容器已重建，新挂载生效"
 else
-    log "自动重建没成功（见上面输出）。请在应用中心重启「摄像头回放台」让新目录生效。"
+    log "找不到 sync_env，跳过授权目录解析"
 fi
 
-exit 0
+# 2) docker 可用性
+if ! command -v docker >/dev/null 2>&1; then
+    log "环境里没有 docker 命令，无法运行容器。请在飞牛「Docker」中确认服务已开启。"
+    [ -n "${TRIM_TEMP_LOGFILE:-}" ] && echo "未检测到 docker 命令，请确认飞牛 Docker 服务已开启。" >>"${TRIM_TEMP_LOGFILE}" 2>/dev/null
+    exit 1
+fi
+
+mkdir -p "${CACHE_DIR}" "${SHARE_VIDEOS}" 2>/dev/null || true
+
+load_mount_dirs
+
+# 3) 计算本次配置签名（镜像 / 共享目录 / 缓存 / 授权挂载 / 核显设备）
+sig="v2|${IMAGE}|${SHARE_VIDEOS}|${CACHE_DIR}"
+for d in "${MOUNT_DIRS[@]:-}"; do
+    [ -n "${d}" ] && sig="${sig}|${d}"
+done
+if [ -d /dev/dri ]; then
+    sig="${sig}|dri"
+fi
+
+exists=""
+running=""
+if docker inspect "${CONTAINER_NAME}" >/dev/null 2>&1; then
+    exists=1
+    if [ "$(docker inspect -f '{{.State.Running}}' "${CONTAINER_NAME}" 2>/dev/null || true)" = "true" ]; then
+        running=1
+    fi
+fi
+saved_sig="$(cat "${CONTAINER_SIG_FILE}" 2>/dev/null || true)"
+
+if [ -n "${exists}" ] && [ "${saved_sig}" = "${sig}" ]; then
+    if [ -n "${running}" ]; then
+        log "配置未变化，容器运行中（${CONTAINER_NAME}），跳过重建"
+        exit 0
+    fi
+    if docker start "${CONTAINER_NAME}" >>"${LOG_FILE}" 2>&1; then
+        log "配置未变化，已启动已有容器 ${CONTAINER_NAME}"
+        exit 0
+    fi
+    log "启动已有容器失败，改为重建"
+fi
+
+# 4) 镜像不存在时拉取：直连 ghcr 失败自动尝试国内加速源，拉完打回原名
+ensure_image() {
+    if docker image inspect "${IMAGE}" >/dev/null 2>&1; then
+        return 0
+    fi
+    local refs=("${IMAGE}") suffix
+    case "${IMAGE}" in
+        ghcr.io/*)
+            suffix="${IMAGE#ghcr.io/}"
+            refs+=("ghcr.1ms.run/${suffix}" "ghcr.nju.edu.cn/${suffix}" "ghcr.m.daocloud.io/${suffix}")
+            ;;
+    esac
+    local ref
+    for ref in "${refs[@]}"; do
+        log "拉取镜像: ${ref}"
+        if command -v timeout >/dev/null 2>&1; then
+            if timeout 300 docker pull "${ref}" >>"${LOG_FILE}" 2>&1; then
+                [ "${ref}" != "${IMAGE}" ] && docker tag "${ref}" "${IMAGE}" >>"${LOG_FILE}" 2>&1 || true
+                return 0
+            fi
+        else
+            if docker pull "${ref}" >>"${LOG_FILE}" 2>&1; then
+                [ "${ref}" != "${IMAGE}" ] && docker tag "${ref}" "${IMAGE}" >>"${LOG_FILE}" 2>&1 || true
+                return 0
+            fi
+        fi
+        log "拉取失败: ${ref}"
+    done
+    return 1
+}
+
+if ! ensure_image; then
+    msg="摄像头回放台镜像拉取失败（${IMAGE}）。请检查 NAS 网络，或在 Docker 中手动拉取该镜像后重试启动。"
+    log "${msg}"
+    [ -n "${TRIM_TEMP_LOGFILE:-}" ] && echo "${msg}" >>"${TRIM_TEMP_LOGFILE}" 2>/dev/null
+    exit 1
+fi
+
+# 5) 重建容器：先清掉旧容器（含 1.4.x compose 留下的同名容器）
+if [ -n "${exists}" ]; then
+    docker rm -f "${CONTAINER_NAME}" >>"${LOG_FILE}" 2>&1 || true
+fi
+
+args=(run -d --name "${CONTAINER_NAME}" --restart unless-stopped
+      -p "${HOST_PORT}:${INNER_PORT}")
+if [ -d /dev/dri ]; then
+    args+=(--device /dev/dri:/dev/dri)
+fi
+args+=(--mount "type=bind,source=${SHARE_VIDEOS},target=/videos,readonly"
+       --mount "type=bind,source=${CACHE_DIR},target=/cache")
+
+allowed_roots="/videos"
+labels_json="{\"/videos\":\"应用共享目录\""
+idx=0
+for d in "${MOUNT_DIRS[@]:-}"; do
+    [ -n "${d}" ] || continue
+    target="/nas/${idx}"
+    args+=(--mount "type=bind,source=${d},target=${target},readonly")
+    allowed_roots="${allowed_roots}:${target}"
+    base="$(basename "${d}")"
+    [ -n "${base}" ] || base="授权目录"
+    labels_json="${labels_json},\"${target}\":\"$(json_escape "${base}")\""
+    idx=$((idx + 1))
+done
+labels_json="${labels_json}}"
+
+args+=(-e "TZ=Asia/Shanghai"
+       -e "CAM_CACHE_MAX_GB=${CAM_CACHE_MAX_GB:-15}"
+       -e "CAM_ENCODER=${CAM_ENCODER:-auto}"
+       -e "CAM_ALLOWED_ROOTS=${allowed_roots}"
+       -e "CAM_ROOT_LABELS=${labels_json}")
+if [ -n "${CAM_HWDECODE:-}" ]; then
+    args+=(-e "CAM_HWDECODE=${CAM_HWDECODE}")
+fi
+args+=("${IMAGE}")
+
+log "启动容器: ${CONTAINER_NAME} 镜像=${IMAGE} 授权目录=${idx} 个"
+if docker "${args[@]}" >>"${LOG_FILE}" 2>&1; then
+    printf '%s' "${sig}" > "${CONTAINER_SIG_FILE}" 2>/dev/null || true
+    log "容器已启动，挂载: /videos ${MOUNT_DIRS[*]:-}"
+    exit 0
+fi
+rm -f "${CONTAINER_SIG_FILE}" 2>/dev/null || true
+msg="摄像头回放台容器启动失败，请查看应用日志 recreate.log。"
+log "${msg}"
+[ -n "${TRIM_TEMP_LOGFILE:-}" ] && echo "${msg}" >>"${TRIM_TEMP_LOGFILE}" 2>/dev/null
+exit 1

@@ -1,27 +1,25 @@
 #!/bin/bash
-# 安装完成：写 .env 并立刻重建容器——首次安装就不需要任何手动命令。
-# 时序上有两种可能（应用中心先建容器 / 先跑本脚本），写完 .env 立刻
-# force-recreate 可以同时盖住两种情况。
+# 安装完成：准备应用数据目录、解析授权目录并拉起容器——首次安装不需要任何手动命令。
 set -u
-
-LOG="${TRIM_TEMP_LOGFILE:-/dev/null}"
 HERE="$(cd "$(dirname "$0")" && pwd)"
+. "${HERE}/common.sh"
+LOG_FILE="${PKGVAR}/install_callback.log"
+mkdir -p "${PKGVAR}" "${CACHE_DIR}" 2>/dev/null || true
+chmod 755 "${PKGVAR}" 2>/dev/null || true
 
-# 授权目录 → .env → 重建容器（统一入口）
-if [ -x "${HERE}/recreate" ]; then
-    "${HERE}/recreate"
+log "---- install_callback (v${TRIM_APPVER:-unknown}) ----"
+if [ -n "${TRIM_UID:-}" ] && [ -n "${TRIM_GID:-}" ]; then
+    chown -R "${TRIM_UID}:${TRIM_GID}" "${PKGVAR}" 2>/dev/null || true
 fi
 
-VAR="${TRIM_PKGVAR:-}"
-if [ -n "$VAR" ]; then
-    mkdir -p "${VAR}/cache" 2>/dev/null || true
-    if [ -n "${TRIM_UID:-}" ] && [ -n "${TRIM_GID:-}" ]; then
-        chown -R "${TRIM_UID}:${TRIM_GID}" "$VAR" 2>/dev/null || true
+if [ -x "${HERE}/recreate" ]; then
+    if ! "${HERE}/recreate"; then
+        log "install_callback: 容器首次启动失败（详情见 recreate.log），应用中心启动时会再次尝试"
     fi
 fi
 
 if ! command -v docker >/dev/null 2>&1; then
-    echo "提示：未检测到 docker 命令，应用可能启动失败。请在飞牛「Docker」中确认服务已开启。" >>"$LOG"
+    log "提示：未检测到 docker 命令，应用可能启动失败。请在飞牛「Docker」中确认服务已开启。"
+    [ -n "${TRIM_TEMP_LOGFILE:-}" ] && echo "未检测到 docker 命令，请确认飞牛 Docker 服务已开启。" >>"${TRIM_TEMP_LOGFILE}" 2>/dev/null
 fi
-
 exit 0

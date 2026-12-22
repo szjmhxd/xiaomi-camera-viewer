@@ -1,46 +1,46 @@
 #!/bin/bash
-# 升级前置钩子：fnOS 升级会用新包覆盖 compose 目录，旧的 .env 会没。
-# 趁旧文件还在，把上次的授权目录收进 nas_dir.list（PKGVAR 下，升级不丢），
-# 升级后的 upgrade_callback → sync_env 就能原样恢复，不用再手动授权一次。
-# 兼容 1.3.1 及更早：那时授权结果写在 compose 的 /nas/N 挂载行或 accessible.list。
+# 升级前置钩子：
+#   1. 停掉旧容器（1.4.x 可能是 compose 容器，名字相同，直接 docker rm -f）
+#   2. 把旧版本里的授权目录（.env NAS_DIR / nas_dir.list / 旧 compose 的 /nas/N 挂载行）
+#      收进 authorized_paths.list，升级后不需要重新授权
 set -u
+HERE="$(cd "$(dirname "$0")" && pwd)"
+. "${HERE}/common.sh"
+LOG_FILE="${PKGVAR}/upgrade_init.log"
+mkdir -p "${PKGVAR}" 2>/dev/null || true
 
-APPNAME="${TRIM_APPNAME:-xiaomi-cam-viewer}"
-PKGVAR="${TRIM_PKGVAR:-/usr/local/apps/@appdata/${APPNAME}}"
-mkdir -p "$PKGVAR" 2>/dev/null || true
+log "---- upgrade_init ----"
+if command -v docker >/dev/null 2>&1; then
+    docker rm -f "${CONTAINER_NAME}" >>"${LOG_FILE}" 2>&1 || true
+fi
 
-COMPOSE=""
-for cand in "/vol1/@appcenter/${APPNAME}/docker/docker-compose.yaml" \
-            "/var/apps/${APPNAME}/docker/docker-compose.yaml" \
-            "/var/apps/${APPNAME}/app/docker/docker-compose.yaml"; do
-    [ -f "$cand" ] && COMPOSE="$cand" && break
-done
-
-FOUND=""
-
-# 当前版本：compose 用 ${NAS_DIR:-默认}:/nas:ro 变量替换，真实路径存在同目录 .env 里
-if [ -n "$COMPOSE" ]; then
-    ENVF="$(dirname "$COMPOSE")/.env"
-    if [ -f "$ENVF" ]; then
-        V="$(grep '^NAS_DIR=' "$ENVF" 2>/dev/null | head -1 | sed 's/^NAS_DIR=//')"
-        [ -n "$V" ] && FOUND="$V"
+if [ ! -s "${AUTH_FILE}" ]; then
+    found=""
+    for envf in "/vol1/@appcenter/${APPNAME}/docker/.env" \
+                "/var/apps/${APPNAME}/docker/.env" \
+                "/var/apps/${APPNAME}/app/docker/.env"; do
+        if [ -f "${envf}" ]; then
+            v="$(grep -m1 '^NAS_DIR=' "${envf}" 2>/dev/null | sed 's/^NAS_DIR=//')"
+            [ -n "${v}" ] && found="${v}" && break
+        fi
+    done
+    if [ -z "${found}" ]; then
+        for listf in "${PKGVAR}/nas_dir.list" \
+                     "/var/apps/${APPNAME}/var/nas_dir.list" \
+                     "/usr/local/apps/@appdata/${APPNAME}/nas_dir.list" \
+                     "/var/apps/${APPNAME}/var/accessible.list"; do
+            if [ -s "${listf}" ]; then
+                found="$(cat "${listf}" 2>/dev/null)"
+                break
+            fi
+        done
+    fi
+    norm="$(normalize_authorized_paths "${found}")"
+    if [ -n "${norm}" ]; then
+        printf '%s\n' "${norm}" > "${AUTH_FILE}.tmp" 2>/dev/null \
+            && chmod 600 "${AUTH_FILE}.tmp" 2>/dev/null \
+            && mv -f "${AUTH_FILE}.tmp" "${AUTH_FILE}" 2>/dev/null
+        log "已迁移旧授权目录: ${norm//$'\n'/, }"
     fi
 fi
-
-# 1.3.1 及更早：apply_mounts 直接写进 compose 的 "/路径:/nas/N:ro" 挂载行
-if [ -z "$FOUND" ] && [ -n "$COMPOSE" ]; then
-    FOUND="$(grep -oE '^[[:space:]]*-[[:space:]]*[^:]+:/nas/[0-9]+:ro' "$COMPOSE" 2>/dev/null \
-        | sed 's/^[[:space:]]*-[[:space:]]*//; s|:/nas/[0-9]*:ro$||' \
-        | grep -v 'share/xiaomi-cam-viewer' || true)"
-fi
-
-# 再旧一点的记法：accessible.list（冒号分隔）
-if [ -z "$FOUND" ]; then
-    FOUND="$(cat "${PKGVAR}/accessible.list" 2>/dev/null || true)"
-fi
-
-if [ -n "$FOUND" ]; then
-    printf '%s\n' "$FOUND" | paste -sd: - >"${PKGVAR}/nas_dir.list" 2>/dev/null || true
-fi
-
 exit 0

@@ -5,13 +5,5 @@
         "name": "xiaomi-cam-viewer/videos"
       }
     ]
-  },
-  "docker-project": {
-    "projects": [
-      {
-        "name": "xiaomi-cam-viewer",
-        "path": "docker"
-      }
-    ]
   }
 }

@@ -1,23 +1,19 @@
 #!/bin/bash
-# 授权目录变更：用户在「应用设置 → 授权目录」勾选后平台会调到这里。
-# 统一走 recreate：写 .env（NAS_DIR）并重建容器让挂载生效，compose 文件本身永远不动。
+# 授权目录变更：用户在「应用设置 → 可访问文件 / 授权目录」勾选后平台会调到这里。
+# 统一走 recreate：解析新的 TRIM_DATA_ACCESSIBLE_PATHS → 更新 authorized_paths.list
+# → 配置有变化时重建容器让挂载生效；配置没变则跳过，尽量不打断正在播放的页面。
 set -u
-
-APPNAME="${TRIM_APPNAME:-xiaomi-cam-viewer}"
-PKGVAR="${TRIM_PKGVAR:-/usr/local/apps/@appdata/${APPNAME}}"
-PLOG="${PKGVAR}/config_callback.log"
 HERE="$(cd "$(dirname "$0")" && pwd)"
+. "${HERE}/common.sh"
+LOG_FILE="${PKGVAR}/config_callback.log"
+mkdir -p "${PKGVAR}" 2>/dev/null || true
 
-mkdir -p "$PKGVAR" 2>/dev/null || true
-printf '%s config_callback 被调用\n' "$(date '+%F %T')" >>"$PLOG" 2>/dev/null || true
-env | grep '^TRIM_' | sort | while IFS= read -r line; do
-    printf '%s env: %s\n' "$(date '+%F %T')" "$line" >>"$PLOG" 2>/dev/null || true
-done
+log "---- config_callback 被调用 ----"
+env | grep '^TRIM_' | sort | while IFS= read -r line; do log "env: ${line}"; done
 
 if [ -x "${HERE}/recreate" ]; then
-    "${HERE}/recreate"
+    "${HERE}/recreate" || log "config_callback: recreate 返回非零（详情见 recreate.log）"
 else
-    printf '%s config_callback: 找不到 recreate，跳过\n' "$(date '+%F %T')" >>"$PLOG" 2>/dev/null || true
+    log "config_callback: 找不到 recreate，跳过"
 fi
-
 exit 0

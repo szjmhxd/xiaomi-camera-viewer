@@ -1,42 +1,47 @@
 #!/bin/bash
-# 容器的启停由飞牛按 config/resource 的 docker-project 声明托管（官方 docker 模板原话：
-# "do nothing, docker application will be started by appcenter"），stop 不能自己动手。
-# 但 start 钩子会被调用——用它做「授权目录 → .env → 重建容器」自愈：
-#   用户在 应用设置 → 访问权限 里勾选录像目录后，只要在应用中心重启一次应用
-#   （或 NAS 重启后开机自启），新路径就会以只读方式挂进容器的 /nas。
-#   具体动作在 cmd/recreate（写 .env 后 force-recreate），和安装/升级/配置
-#   回调走同一入口，.env 没变化时重建也无副作用。
+# 飞牛 fnOS 生命周期脚本：容器由本脚本管理（不再依赖 docker-project / compose）。
+#
+#   start   解析授权目录并以最新挂载重建（或复用）容器，实现「授权目录 → 容器挂载」自愈
+#   stop    停止容器
+#   status  运行中返回 0，未运行返回 3
+#
+# 容器参数全部在 cmd/recreate 里拼装：授权目录逐个只读挂到 /nas/0、/nas/1…，
+# 共享目录挂 /videos，缓存挂 /cache，宿主有 /dev/dri 时自动透传核显。
 set -u
 
-APPNAME="${TRIM_APPNAME:-xiaomi-cam-viewer}"
-PKGVAR="${TRIM_PKGVAR:-/usr/local/apps/@appdata/${APPNAME}}"
-PLOG="${PKGVAR}/main.log"
 HERE="$(cd "$(dirname "$0")" && pwd)"
-mkdir -p "$PKGVAR" 2>/dev/null || true
-log() {
-    printf '%s %s\n' "$(date '+%F %T')" "$*" >>"$PLOG" 2>/dev/null || true
-    [ -n "${TRIM_TEMP_LOGFILE:-}" ] && printf '%s\n' "$*" >>"$TRIM_TEMP_LOGFILE" 2>/dev/null || true
-    return 0
-}
+. "${HERE}/common.sh"
+LOG_FILE="${PKGVAR}/main.log"
 
 case "${1:-}" in
     start)
         log "---- main start ----"
-        env | grep '^TRIM_DATA' | sort | while IFS= read -r line; do log "env: ${line}"; done
-        # 授权目录 → .env → force-recreate；失败不影响启动（容器由应用中心托管）
+        env | grep '^TRIM_' | sort | while IFS= read -r line; do log "env: ${line}"; done
         if [ -x "${HERE}/recreate" ]; then
-            "${HERE}/recreate" || log "recreate 返回非零，不影响启动"
-        else
-            log "main start: 找不到 recreate，跳过挂载自愈"
+            if "${HERE}/recreate"; then
+                exit 0
+            fi
+            log "recreate 失败，容器未能启动"
+            [ -n "${TRIM_TEMP_LOGFILE:-}" ] && {
+                printf '摄像头回放台启动失败：容器未能创建。\n'
+                printf '常见原因：Docker 服务未开启、镜像拉取失败（ghcr.io 被阻断）或磁盘空间不足。\n'
+                printf '详情见应用数据目录下的 recreate.log。\n'
+            } >>"${TRIM_TEMP_LOGFILE}" 2>/dev/null
+            exit 1
+        fi
+        log "main start: 找不到 recreate，无法启动容器"
+        exit 1
+        ;;
+    stop)
+        log "---- main stop ----"
+        if command -v docker >/dev/null 2>&1; then
+            docker stop -t 10 "${CONTAINER_NAME}" >>"${LOG_FILE}" 2>&1 || true
         fi
         exit 0
         ;;
-    stop)
-        # 应用中心会停 compose 项目，这里不动，避免两边打架
-        exit 0
-        ;;
     status)
-        if docker inspect -f '{{.State.Running}}' "$APPNAME" 2>/dev/null | grep -q '^true$'; then
+        if command -v docker >/dev/null 2>&1 \
+           && [ "$(docker inspect -f '{{.State.Running}}' "${CONTAINER_NAME}" 2>/dev/null || true)" = "true" ]; then
             exit 0
         fi
         exit 3

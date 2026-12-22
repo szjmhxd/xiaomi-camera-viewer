@@ -194,9 +194,9 @@ docker compose up -d
 ### 打包（零依赖 Node，不需要 fnpack）
 
 ```bash
-node scripts/build-fpk.mjs                 # 默认 platform=all → dist/xiaomi-cam-viewer_1.8.0.fpk，并生成 dist/fnpack-src/
+node scripts/build-fpk.mjs                 # 默认 platform=all → dist/xiaomi-cam-viewer_1.8.1.fpk，并生成 dist/fnpack-src/
 node scripts/build-fpk.mjs --platform both # 同时产出 x86 / arm 两个包
-node scripts/build-fpk.mjs --version 1.8.0
+node scripts/build-fpk.mjs --version 1.8.1
 # 兼容入口（内部同样调用 Node 脚本）：./fnos/build.sh
 ```
 

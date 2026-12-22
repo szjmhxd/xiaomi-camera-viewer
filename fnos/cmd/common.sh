@@ -22,7 +22,9 @@ AUTH_FILE="${PKGVAR}/authorized_paths.list"
 PID_FILE="${PKGVAR}/app.pid"
 SIG_FILE="${PKGVAR}/app.sig"
 APP_LOG="${PKGVAR}/app.log"
-HOST_PORT="${CAM_HOST_PORT:-${TRIM_SERVICE_PORT:-18765}}"
+# 通过飞牛统一网关访问：只监听应用目录下的 Unix Socket，不开放任何 TCP 端口
+SOCKET_PATH="${APP_DIR}/app.sock"
+GATEWAY_PREFIX="/app/${APPNAME}"
 # 仅用于清理 1.5.x 及更早版本遗留的 Docker 容器
 CONTAINER_NAME="${CAM_CONTAINER_NAME:-xiaomi-cam-viewer}"
 LOG_FILE="${PKGVAR}/fpk.log"
@@ -82,7 +84,9 @@ user_msg() {
 # 查找宿主机 python3（fnOS 自带 /usr/bin/python3，可用 CAM_PYTHON 覆盖）
 find_python3() {
     local p
-    for p in "${CAM_PYTHON:-}" "$(command -v python3 2>/dev/null || true)" \
+    for p in "${CAM_PYTHON:-}" \
+             /var/apps/python312/target/bin/python3 \
+             "$(command -v python3 2>/dev/null || true)" \
              /usr/bin/python3 /usr/local/bin/python3 /usr/trim/bin/python3 \
              /usr/bin/python3.12 /usr/bin/python3.11 /usr/bin/python3.10 /usr/bin/python3.9; do
         [ -n "${p}" ] || continue

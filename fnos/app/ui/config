@@ -4,9 +4,10 @@
       "title": "摄像头回放台",
       "icon": "images/icon_{0}.png",
       "type": "iframe",
-      "protocol": "http",
-      "port": "18765",
-      "url": "/",
+      "protocol": "",
+      "gatewayPrefix": "/app/xiaomi-cam-viewer",
+      "gatewaySocket": "app.sock",
+      "url": "/app/xiaomi-cam-viewer",
       "allUsers": true
     }
   }

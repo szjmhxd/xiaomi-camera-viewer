@@ -99,8 +99,10 @@
     return `${y}${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
   };
 
+  // 兼容根路径、飞牛统一网关子路径（/app/xiaomi-cam-viewer/）与小管家代理（/camera/）
+  const url = (path) => new URL(String(path || "").replace(/^\.\//, "").replace(/^\/+/, ""), document.baseURI).toString();
   const api = async (path, opts) => {
-    const r = await fetch(path, opts);
+    const r = await fetch(url(path), opts);
     if (!r.ok) {
       let msg = `${r.status} ${r.statusText}`;
       try { const j = await r.json(); if (j.error) msg = j.error; } catch (_) {}
@@ -511,7 +513,7 @@
       if (tok !== coverToken) return;
       el.cover.onload = () => { if (tok === coverToken) el.cover.classList.remove("hide"); };
       el.cover.onerror = () => { if (tok === coverToken) el.cover.classList.add("hide"); };
-      el.cover.src = `/api/thumb?id=${encodeURIComponent(seg.id)}&t=${(off + 0.6).toFixed(2)}`;
+      el.cover.src = url(`/api/thumb?id=${encodeURIComponent(seg.id)}&t=${(off + 0.6).toFixed(2)}`);
     }, 180);
   }
   function hideCover() {
@@ -583,14 +585,14 @@
 
     const id = encodeURIComponent(seg.id);
     if (cached) {
-      el.video.src = `/api/media?id=${id}`;
+      el.video.src = url(`/api/media?id=${id}`);
       const onMeta = () => {
         try { el.video.currentTime = off; } catch (_) {}
       };
       el.video.addEventListener("loadedmetadata", onMeta, { once: true });
       el.video.load();
     } else {
-      el.video.src = `/api/stream?id=${id}&ss=${off.toFixed(2)}`;
+      el.video.src = url(`/api/stream?id=${id}&ss=${off.toFixed(2)}`);
       el.video.load();
       api(`/api/prepare?id=${id}`).then(() => { seg.cached = true; }).catch(() => {});
     }
@@ -1739,7 +1741,7 @@
       if (t <= f) return toast("结束时间要晚于开始时间");
       close();
       const a = document.createElement("a");
-      a.href = `/api/export?date=${S.date}&from=${hm(f)}&to=${hm(t)}`;
+      a.href = url(`/api/export?date=${S.date}&from=${hm(f)}&to=${hm(t)}`);
       a.download = "";
       document.body.appendChild(a);
       a.click();

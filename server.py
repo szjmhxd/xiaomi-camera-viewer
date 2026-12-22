@@ -32,6 +32,7 @@ import os
 import re
 import shutil
 import socket
+import socketserver
 import subprocess
 import sys
 import threading
@@ -41,7 +42,33 @@ from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-VERSION = "1.7.1"
+VERSION = "1.8.0"
+
+
+def base_path() -> str:
+    """统一网关子路径前缀（如 /app/xiaomi-cam-viewer）；独立运行时为空。"""
+    raw = os.environ.get("CAM_BASE_PATH", "").strip()
+    if not raw or raw == "/":
+        return ""
+    return "/" + raw.strip("/")
+
+
+def strip_base_path(path: str) -> str:
+    base = base_path()
+    if base and (path == base or path.startswith(base + "/")):
+        return path[len(base):] or "/"
+    return path
+
+
+if hasattr(socketserver, "UnixStreamServer"):
+    class ThreadingUnixHTTPServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
+        """通过 Unix Socket 接入飞牛统一网关，不监听任何网络端口。"""
+        daemon_threads = True
+        allow_reuse_address = True
+        server_name = "localhost"
+        server_port = 0
+else:  # Windows 本地开发没有 AF_UNIX，服务仍可用 TCP 方式运行
+    ThreadingUnixHTTPServer = None
 
 # 米家 SD 卡文件名：<当天小时>H? 实际为 <分钟内分钟>M<秒>S_<unix 起始时间戳>.mp4
 NAME_RE = re.compile(r"^(\d{1,3})M(\d{1,2})S_(\d{9,11})\.mp4$", re.I)
@@ -1312,6 +1339,10 @@ class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     app: App
 
+    def address_string(self):
+        # Unix Socket 的客户端地址为空，日志里统一记 local
+        return "local"
+
     # -- 输出 -------------------------------------------------------------
     def _json(self, obj, code=200):
         body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
@@ -1386,7 +1417,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         try:
             u = urllib.parse.urlparse(self.path)
-            path = urllib.parse.unquote(u.path)
+            path = strip_base_path(urllib.parse.unquote(u.path))
             q = {k: v[0] for k, v in urllib.parse.parse_qs(u.query).items()}
             if path == "/api/encoder":
                 return self._api_set_encoder()
@@ -1495,7 +1526,7 @@ class Handler(BaseHTTPRequestHandler):
     def route(self, head=False):
         try:
             u = urllib.parse.urlparse(self.path)
-            path = urllib.parse.unquote(u.path)
+            path = strip_base_path(urllib.parse.unquote(u.path))
             q = {k: v[0] for k, v in urllib.parse.parse_qs(u.query).items()}
 
             if path in ("/", "/index.html"):
@@ -1542,6 +1573,12 @@ class Handler(BaseHTTPRequestHandler):
                  ".png": "image/png",
                  ".ico": "image/x-icon"}.get(target.suffix.lower(), "application/octet-stream")
         body = target.read_bytes()
+        if rel == "index.html":
+            # 注入 <base>，让页面里的静态资源与 API 在统一网关子路径下也能用相对地址
+            html = body.decode("utf-8")
+            base_href = (base_path() or "") + "/"
+            html = html.replace("<head>", f'<head>\n<base href="{base_href}">', 1)
+            body = html.encode("utf-8")
         self.send_response(200)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
@@ -1907,6 +1944,8 @@ def build_parser():
     p.add_argument("--host", default="0.0.0.0",
                    help="监听地址；默认 0.0.0.0 表示同一局域网的手机也能访问，"
                         "只想本机用就填 127.0.0.1")
+    p.add_argument("--socket", default=None,
+                   help="监听 Unix Domain Socket（飞牛统一网关使用），设置后不监听任何 TCP 端口")
     p.add_argument("--cache", default=None, help="转码缓存目录，默认用户本地缓存")
     p.add_argument("--cache-max-gb", type=float, default=20.0,
                    help="缓存上限，超出按最久未用淘汰；0 表示不缓存")
@@ -1998,28 +2037,50 @@ def main(argv=None) -> int:
         print("[i] 尚未选择录像目录，启动后在网页里点「选择文件夹」。")
 
     handler = type("BoundHandler", (Handler,), {"app": app})
-    try:
-        httpd = ThreadingHTTPServer((args.host, args.port), handler)
-    except OSError as exc:
-        print(f"[!] 端口 {args.port} 无法监听: {exc}", file=sys.stderr)
-        return 2
+    socket_path = None
+    if args.socket:
+        if ThreadingUnixHTTPServer is None:
+            print("[!] 当前系统不支持 Unix Socket，请改用 --host / --port 监听 TCP", file=sys.stderr)
+            return 2
+        socket_path = Path(args.socket).expanduser()
+        try:
+            socket_path.parent.mkdir(parents=True, exist_ok=True)
+            socket_path.unlink(missing_ok=True)
+            httpd = ThreadingUnixHTTPServer(str(socket_path), handler)
+            try:
+                os.chmod(socket_path, 0o666)  # 与飞牛官方示例一致，供统一网关本地转发
+            except OSError:
+                pass
+        except OSError as exc:
+            print(f"[!] Unix Socket {socket_path} 无法监听: {exc}", file=sys.stderr)
+            return 2
+        print(f"[*] 统一网关 : {base_path() or '/'}  (socket {socket_path})")
+        print("[*] 未监听 TCP 端口，仅通过飞牛统一网关访问")
+        url = ""
+    else:
+        try:
+            httpd = ThreadingHTTPServer((args.host, args.port), handler)
+        except OSError as exc:
+            print(f"[!] 端口 {args.port} 无法监听: {exc}", file=sys.stderr)
+            return 2
+        url = f"http://127.0.0.1:{args.port}/"
     httpd.daemon_threads = True
 
-    url = f"http://127.0.0.1:{args.port}/"
-    print(f"[*] 本机访问 : {url}")
-    if args.host in ("0.0.0.0", "", "::"):
-        lan = lan_addresses(args.port)
-        if lan:
-            print("[*] 手机访问 : " + "   ".join(lan))
-            print("[i] 同一 Wi-Fi 下的手机/平板打开上面的地址即可，"
-                  "文件夹列表就是这台电脑的磁盘。")
-        print("[!] 注意：服务没有密码，局域网内任何人都能看这些录像。"
-              "不想开放时用 --host 127.0.0.1 重开。")
-    else:
-        print(f"[*] 仅监听 {args.host}，其他设备无法访问")
+    if url:
+        print(f"[*] 本机访问 : {url}")
+        if args.host in ("0.0.0.0", "", "::"):
+            lan = lan_addresses(args.port)
+            if lan:
+                print("[*] 手机访问 : " + "   ".join(lan))
+                print("[i] 同一 Wi-Fi 下的手机/平板打开上面的地址即可，"
+                      "文件夹列表就是这台电脑的磁盘。")
+            print("[!] 注意：服务没有密码，局域网内任何人都能看这些录像。"
+                  "不想开放时用 --host 127.0.0.1 重开。")
+        else:
+            print(f"[*] 仅监听 {args.host}，其他设备无法访问")
     print("[*] Ctrl+C 停止")
 
-    if not args.no_browser:
+    if not args.no_browser and url:
         try:
             import webbrowser
             threading.Timer(1.0, lambda: webbrowser.open(url)).start()
@@ -2032,6 +2093,11 @@ def main(argv=None) -> int:
         print("\n[*] 已停止")
     finally:
         httpd.server_close()
+        if socket_path is not None:
+            try:
+                socket_path.unlink(missing_ok=True)
+            except OSError:
+                pass
     return 0
 
 

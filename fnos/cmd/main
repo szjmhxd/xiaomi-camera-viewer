@@ -29,14 +29,15 @@ is_running() {
     return 0
 }
 
-port_open() {
+socket_open() {
     [ -n "${PY_BIN:-}" ] || return 1
-    "${PY_BIN}" - "${HOST_PORT}" <<'PY' >/dev/null 2>&1
+    [ -S "${SOCKET_PATH}" ] || return 1
+    "${PY_BIN}" - "${SOCKET_PATH}" <<'PY' >/dev/null 2>&1
 import socket, sys
-s = socket.socket()
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
 s.settimeout(0.5)
 try:
-    s.connect(("127.0.0.1", int(sys.argv[1])))
+    s.connect(sys.argv[1])
 except OSError:
     sys.exit(1)
 finally:
@@ -54,7 +55,8 @@ report_failure() {
         echo "ffmpeg: ${FFMPEG_BIN:-未找到}"
         echo "应用目录: ${APP_DIR}"
         echo "数据目录: ${PKGVAR}"
-        echo "监听端口: ${HOST_PORT}"
+        echo "统一网关: ${GATEWAY_PREFIX}"
+        echo "Socket: ${SOCKET_PATH}"
         echo ""
         echo "--- app.log 最后 15 行 ---"
         tail -n 15 "${APP_LOG}" 2>/dev/null || echo "（暂无输出）"
@@ -83,7 +85,7 @@ build_roots_and_labels() {
 compute_sig() {
     local mtime
     mtime="$(stat -c %Y "${APP_DIR}/server.py" 2>/dev/null || echo 0)"
-    APP_SIG="v3|${TRIM_APPVER:-}|${HOST_PORT}|${CACHE_DIR}|${SHARE_VIDEOS}|${PY_BIN}|${FFMPEG_BIN}|${mtime}|${CAM_ENCODER:-auto}|${CAM_CACHE_MAX_GB:-15}"
+    APP_SIG="v4|${TRIM_APPVER:-}|${GATEWAY_PREFIX}|${SOCKET_PATH}|${CACHE_DIR}|${SHARE_VIDEOS}|${PY_BIN}|${FFMPEG_BIN}|${mtime}|${CAM_ENCODER:-auto}|${CAM_CACHE_MAX_GB:-15}"
     local p
     for p in "${ROOT_PATHS[@]}"; do
         APP_SIG="${APP_SIG}|${p}"
@@ -104,7 +106,7 @@ stop_app() {
             kill -KILL "${pid}" 2>/dev/null || true
         fi
     fi
-    rm -f "${PID_FILE}" 2>/dev/null || true
+    rm -f "${PID_FILE}" "${SOCKET_PATH}" 2>/dev/null || true
     return 0
 }
 
@@ -156,16 +158,18 @@ start_app() {
     # 5) 清理 1.5.x 遗留容器，避免旧容器继续占用 18765 端口
     cleanup_legacy_container
 
-    log "启动原生服务: python=${PY_BIN} ffmpeg=${FFMPEG_BIN} ffprobe=${FFPROBE_BIN:-未找到} 端口=${HOST_PORT} 授权目录=${#ROOT_PATHS[@]} 个"
+    log "启动原生服务: python=${PY_BIN} ffmpeg=${FFMPEG_BIN} ffprobe=${FFPROBE_BIN:-未找到} 网关=${GATEWAY_PREFIX} socket=${SOCKET_PATH} 授权目录=${#ROOT_PATHS[@]} 个"
     if [ -s "${APP_LOG}" ] && [ "$(stat -c %s "${APP_LOG}" 2>/dev/null || echo 0)" -gt 5242880 ]; then
         mv -f "${APP_LOG}" "${APP_LOG}.1" 2>/dev/null || true
     fi
 
     (
         cd "${APP_DIR}" || exit 1
+        rm -f "${SOCKET_PATH}" 2>/dev/null || true
         export CAM_ALLOWED_ROOTS="${ALLOWED_JSON}"
         export CAM_ROOT_LABELS="${LABELS_JSON}"
         export CAM_ROOT="${SHARE_VIDEOS}"
+        export CAM_BASE_PATH="${GATEWAY_PREFIX}"
         export CAM_CACHE="${CACHE_DIR}"
         export CAM_FFMPEG="${FFMPEG_BIN}"
         if [ -n "${FFPROBE_BIN}" ]; then
@@ -178,8 +182,7 @@ start_app() {
         export PYTHONDONTWRITEBYTECODE=1
         nohup "${PY_BIN}" "${APP_DIR}/server.py" \
             --cache "${CACHE_DIR}" \
-            --host 0.0.0.0 \
-            --port "${HOST_PORT}" \
+            --socket "${SOCKET_PATH}" \
             --cache-max-gb "${CAM_CACHE_MAX_GB:-15}" \
             --no-browser >>"${APP_LOG}" 2>&1 </dev/null &
         echo $! >"${PID_FILE}"
@@ -198,7 +201,7 @@ start_app() {
             report_failure "服务启动后立即退出（详见 app.log）"
             return 1
         fi
-        if port_open; then
+        if socket_open; then
             ready=1
             break
         fi
@@ -210,9 +213,9 @@ start_app() {
         return 1
     fi
     if [ "${ready}" = "1" ]; then
-        log "原生服务已启动 pid=${pid} 端口=${HOST_PORT}"
+        log "原生服务已启动 pid=${pid} 网关=${GATEWAY_PREFIX} socket=${SOCKET_PATH}"
     else
-        log "原生服务进程已启动 pid=${pid}，端口 ${HOST_PORT} 仍在加载录像索引（详见 app.log）"
+        log "原生服务进程已启动 pid=${pid}，Socket ${SOCKET_PATH} 仍在加载录像索引（详见 app.log）"
     fi
     printf '%s' "${APP_SIG}" >"${SIG_FILE}" 2>/dev/null || true
     return 0

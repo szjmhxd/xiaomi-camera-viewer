@@ -157,7 +157,7 @@ docker compose up -d
 
 ## 飞牛 fnOS 应用
 
-`fnos/` 是可直接打包成 `.fpk` 的工程。**1.6.0 起改为原生代码运行**：`app.tgz` 直接携带 `server.py` 与 `web/` 前端，安装后由生命周期脚本用宿主机 `python3` 启动，**不依赖 Docker，也不会拉取镜像**；转码与探测优先复用飞牛影视内置的 `/usr/trim/lib/mediasrv/ffmpeg` / `ffprobe`，没有时再找 PATH 或常见路径。装完后桌面会出现图标，点开就是同一个页面，不需要自己写 compose、也不用手动开端口。
+`fnos/` 是可直接打包成 `.fpk` 的工程。**1.6.0 起改为原生代码运行**：`app.tgz` 直接携带 `server.py` 与 `web/` 前端，安装后由生命周期脚本用 Python 运行时启动，**不依赖 Docker，也不会拉取镜像**；转码与探测优先复用飞牛影视内置的 `/usr/trim/lib/mediasrv/ffmpeg` / `ffprobe`，没有时再找 PATH 或常见路径。**1.8.0 起按飞牛应用中心规范接入统一网关**：只监听应用目录下的 `app.sock`，不再监听 / 占用 TCP 端口，NAS 登录态由系统统一校验；应用以专用低权限用户运行（加入 `video` / `render` 组保留核显、独显加速），并声明依赖 `python312` 运行时。装完后桌面会出现绿色米家云台图标，点开即用。
 
 安装后有几件事要清楚：
 
@@ -168,7 +168,7 @@ docker compose up -d
 - **多种授权路径格式都兼容**：`cmd/sync_env` 支持 fnOS 各版本可能下发的冒号 / 分号 / 逗号 / 换行分隔与 JSON 数组格式（含引号、空值清空授权），并把结果持久化到 `var/authorized_paths.list`；平台没下发变量（开机自启、升级等时机）时沿用上次记录，升级时还会自动迁移 1.4.x 的 `.env` / `nas_dir.list`。排查问题看 `var/` 下的 `main.log`、`app.log`、`sync_env.log`。
 - **从 1.5.x 升级**：升级时会自动清理旧版遗留的 Docker 容器（`docker rm -f xiaomi-cam-viewer`），避免旧容器继续占用 18765 端口；缓存与授权目录沿用，不需要重新配置。
 - **安装 / 启用不再卡住**：原生启动只做环境检查与拉起 `python3 server.py`，没有镜像下载，几秒内完成启动。
-- **端口 18765**：写在 manifest 的 `service_port` 里，飞牛会自动放行。
+- **统一网关访问，不开放端口**：桌面图标通过飞牛统一网关 `/app/xiaomi-cam-viewer` 转发到 `target/app.sock`，不再声明 `service_port`，也不依赖 18765 端口；在浏览器里直接访问 NAS 地址下的 `/app/xiaomi-cam-viewer/` 同样会先经过 NAS 登录校验。独立运行（直接 `python server.py`）仍保留 TCP 监听方式，方便本机开发与 Docker 使用。
 - **缓存与日志**写在应用数据目录 `@appdata/xiaomi-cam-viewer`（`cache/`、`app.log`），上限 15 GB，升级应用不会丢。卸载只删应用本体，录像与缓存保留。
 - **核显解码 + 转码**：原生进程配合飞牛内置 ffmpeg，带 Intel 核显的机器（如 i3-8100T 的 UHD 630）在顶栏「视频转码」里选「自动」或硬件项即可使用硬件解码 + 编码，失败自动回退 CPU；需要时可用 `CAM_FFMPEG` / `CAM_FFPROBE` 指定自定义 ffmpeg。
 
@@ -176,10 +176,11 @@ docker compose up -d
 
 | 文件 | 作用 |
 | --- | --- |
-| `manifest` | 应用元数据：appname、版本、端口、桌面入口 |
+| `manifest` | 应用元数据：appname、版本、统一网关入口（不再写 service_port）、python312 依赖、开发者「十早九木」 |
 | `config/resource` | 只声明共享目录 `xiaomi-cam-viewer/videos` |
-| `config/privilege` | 运行身份：以 root 运行（读取授权目录文件与访问 `/dev/dri` 需要） |
-| `app/ui/config` | 桌面入口（iframe 打开 18765 端口） |
+| `config/privilege` | 运行身份：专用应用用户 `run-as=package`，加入 `video` / `render` 组访问硬件编解码设备 |
+| `app/ui/config` | 桌面入口：统一网关 `/app/xiaomi-cam-viewer`，Socket 为 `app.sock` |
+| `app/ui/images/icon_*.png` | 绿色米家渐变背景 + 白色云台摄像头图标（64 / 256） |
 | `cmd/common.sh` | 公共变量、python3 / ffmpeg 查找、授权路径解析、旧容器清理 |
 | `cmd/sync_env` | 解析并持久化 `TRIM_DATA_ACCESSIBLE_PATHS`（多格式兼容 + 旧版本迁移） |
 | `cmd/main` | 原生服务管理：`start` 组装 `CAM_ALLOWED_ROOTS` / `CAM_ROOT_LABELS` 并启动（配置或版本变化时自动重启）；`stop` 停止；`status` 查询进程 |
@@ -193,9 +194,9 @@ docker compose up -d
 ### 打包（零依赖 Node，不需要 fnpack）
 
 ```bash
-node scripts/build-fpk.mjs                 # 默认 platform=all → dist/xiaomi-cam-viewer_1.6.0.fpk
+node scripts/build-fpk.mjs                 # 默认 platform=all → dist/xiaomi-cam-viewer_1.8.0.fpk，并生成 dist/fnpack-src/
 node scripts/build-fpk.mjs --platform both # 同时产出 x86 / arm 两个包
-node scripts/build-fpk.mjs --version 1.6.0
+node scripts/build-fpk.mjs --version 1.8.0
 # 兼容入口（内部同样调用 Node 脚本）：./fnos/build.sh
 ```
 

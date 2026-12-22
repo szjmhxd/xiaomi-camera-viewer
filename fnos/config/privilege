@@ -1,5 +1,8 @@
 {
   "defaults": {
-    "run-as": "root"
-  }
+    "run-as": "package"
+  },
+  "username": "xiaomi-cam-viewer",
+  "groupname": "xiaomi-cam-viewer",
+  "join-groups": ["video", "render"]
 }

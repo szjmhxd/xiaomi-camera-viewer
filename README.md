@@ -6,7 +6,7 @@
 
 ![主界面](docs/screenshot-main.jpg)
 
-> 配图里的监控画面做了重度模糊处理，其余界面元素是真实截图。
+> 配图使用的是 1.8.1 的真实界面，播放区为蓝色渐变示例录像。
 
 设计思路与实现见[博客文章](https://szjmhxd.github.io/posts/3607da41/)，安装包见 [Releases](https://github.com/szjmhxd/xiaomi-camera-viewer/releases)。
 
@@ -31,7 +31,7 @@ python server.py
 python server.py --root "D:/xiaomi_camera_videos"
 ```
 
-只依赖 Python 3.9+ 和系统里的 ffmpeg，没有 pip 依赖。不想装 Python 也行，两个免安装选择：Windows 用 [Release](https://github.com/szjmhxd/xiaomi-camera-viewer/releases) 里的单文件 `XiaomiCamViewer-1.6.0-win-x64.exe`（把 `ffmpeg.exe`/`ffprobe.exe` 放同目录或加进 PATH），NAS 用 Docker 镜像 `docker compose up -d`，见 [Docker 部署](#docker-部署)。
+只依赖 Python 3.9+ 和系统里的 ffmpeg，没有 pip 依赖。不想装 Python 也行，两个免安装选择：Windows 用 [Releases](https://github.com/szjmhxd/xiaomi-camera-viewer/releases) 提供的单文件可执行程序（把 `ffmpeg.exe`/`ffprobe.exe` 放同目录或加进 PATH），NAS 用 Docker 镜像 `docker compose up -d`，见 [Docker 部署](#docker-部署)；飞牛 fnOS 则可以直接安装 `.fpk` 应用。
 
 ---
 
@@ -117,10 +117,10 @@ docker compose up -d
 镜像由 GitHub Actions 构建（amd64 + arm64），推 tag 或改主分支都会触发。**首次构建完成后，需要到 GitHub 仓库的 Packages 页面把镜像可见性改成 public**，否则 NAS 拉取会返回 401。不想用现成镜像就本地构建：
 
 ```bash
-docker build -t xiaomi-camera-viewer:1.6.0 .
+docker build -t xiaomi-camera-viewer:1.8.1 .
 ```
 
-然后把 compose 里的 `image:` 换成 `xiaomi-camera-viewer:1.6.0`，或改成 `build: .`。
+然后把 compose 里的 `image:` 换成 `xiaomi-camera-viewer:1.8.1`，或改成 `build: .`。
 
 ### 国内拉取镜像（ghcr.io 被重置）
 
@@ -140,12 +140,12 @@ curl -sI https://ghcr.m.daocloud.io/v2/ | head -1
 
 ```bash
 # 1) 拉
-docker pull ghcr.1ms.run/szjmhxd/xiaomi-camera-viewer:1.6.0
-#    或 docker pull ghcr.nju.edu.cn/szjmhxd/xiaomi-camera-viewer:1.6.0
+docker pull ghcr.1ms.run/szjmhxd/xiaomi-camera-viewer:1.8.1
+#    或 docker pull ghcr.nju.edu.cn/szjmhxd/xiaomi-camera-viewer:1.8.1
 
 # 2) 打回原名（关键，否则 compose 认不到）
-docker tag ghcr.1ms.run/szjmhxd/xiaomi-camera-viewer:1.6.0 \
-           ghcr.io/szjmhxd/xiaomi-camera-viewer:1.6.0
+docker tag ghcr.1ms.run/szjmhxd/xiaomi-camera-viewer:1.8.1 \
+           ghcr.io/szjmhxd/xiaomi-camera-viewer:1.8.1
 
 # 3) 直接起，本地已有镜像就不会再去拉
 docker compose up -d

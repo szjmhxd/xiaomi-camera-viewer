@@ -275,6 +275,30 @@ function buildOne(platform, version) {
   return { outFile, name: fpkName, sha256 };
 }
 
+/** 生成可供官方 fnpack（带开发者证书签名）直接打包的源目录。 */
+function prepareFnpackSrc() {
+  const out = path.join(DIST, 'fnpack-src');
+  fs.rmSync(out, { recursive: true, force: true });
+  fs.mkdirSync(out, { recursive: true });
+  for (const dir of ['cmd', 'config', 'wizard']) {
+    copyDir(path.join(FPK_DIR, dir), path.join(out, dir));
+  }
+  for (const file of ['ICON.PNG', 'ICON_256.PNG']) {
+    fs.copyFileSync(path.join(FPK_DIR, file), path.join(out, file));
+  }
+  if (fs.existsSync(path.join(ROOT, 'LICENSE'))) {
+    fs.copyFileSync(path.join(ROOT, 'LICENSE'), path.join(out, 'LICENSE'));
+  }
+  const manifest = baseManifest.replace(/^checksum\s*=.*\r?\n?/m, '').replace(/\r\n/g, '\n');
+  fs.writeFileSync(path.join(out, 'manifest'), manifest.endsWith('\n') ? manifest : manifest + '\n', 'utf8');
+  const appDir = path.join(out, 'app');
+  fs.mkdirSync(appDir, { recursive: true });
+  copyDir(path.join(FPK_DIR, 'app', 'ui'), path.join(appDir, 'ui'));
+  fs.copyFileSync(path.join(ROOT, 'server.py'), path.join(appDir, 'server.py'));
+  copyDir(path.join(ROOT, 'web'), path.join(appDir, 'web'));
+  console.log('[build-fpk] 已生成官方 fnpack 签名源目录：' + path.relative(process.cwd(), out));
+}
+
 function main() {
   fs.mkdirSync(DIST, { recursive: true });
   assertLfScripts();
@@ -289,6 +313,7 @@ function main() {
   }
 
   const outputs = platforms.map((p) => buildOne(p, versionArg));
+  if (platforms.includes('all')) prepareFnpackSrc();
   if (outputs.length) {
     fs.writeFileSync(
       path.join(DIST, 'SHA256SUMS.txt'),

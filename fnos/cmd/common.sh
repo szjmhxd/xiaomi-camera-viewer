@@ -71,7 +71,7 @@ else
         fi
     done
     if [ -z "${IMAGE}" ]; then
-        IMAGE="ghcr.io/szjmhxd/xiaomi-camera-viewer:${TRIM_APPVER:-1.5.1}"
+        IMAGE="ghcr.io/szjmhxd/xiaomi-camera-viewer:${TRIM_APPVER:-1.5.2}"
     fi
 fi
 
@@ -86,6 +86,30 @@ log() {
 # 给应用中心弹窗 / 安装向导看的简短提示
 user_msg() {
     [ -n "${TRIM_TEMP_LOGFILE:-}" ] && printf '%s\n' "$*" >>"${TRIM_TEMP_LOGFILE}" 2>/dev/null || true
+    return 0
+}
+
+# 本地是否已有镜像（需要 docker 可用）
+image_present() {
+    command -v docker >/dev/null 2>&1 || return 1
+    docker image inspect "${IMAGE}" >/dev/null 2>&1
+}
+
+# 在后台执行 recreate：安装/启用回调先把控制权还给应用中心，
+# 首次拉取镜像（几百 MB）不再阻塞「安装中 / 启用中」弹窗。
+spawn_recreate_bg() {
+    local script="${HERE}/recreate"
+    if [ ! -x "${script}" ]; then
+        log "spawn_recreate_bg: 找不到可执行的 ${script}"
+        return 1
+    fi
+    mkdir -p "${PKGVAR}" 2>/dev/null || true
+    if command -v setsid >/dev/null 2>&1; then
+        setsid nohup "${script}" >>"${PKGVAR}/recreate.bg.log" 2>&1 </dev/null &
+    else
+        nohup "${script}" >>"${PKGVAR}/recreate.bg.log" 2>&1 </dev/null &
+    fi
+    disown 2>/dev/null || true
     return 0
 }
 

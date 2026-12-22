@@ -18,6 +18,15 @@ case "${1:-}" in
         log "---- main start ----"
         env | grep '^TRIM_' | sort | while IFS= read -r line; do log "env: ${line}"; done
         if [ -x "${HERE}/recreate" ]; then
+            # 首次启用时镜像可能还没拉过（几百 MB）。同步拉取会让应用中心一直显示「启用中」，
+            # 这里先确认本地镜像：不存在就交给后台 recreate，立即返回成功，进度写在 recreate.log / pull.log。
+            if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1 \
+               && ! image_present; then
+                if spawn_recreate_bg; then
+                    log "本地缺少镜像 ${IMAGE}，已在后台拉取并启动容器（进度见 pull.log / recreate.log）"
+                    exit 0
+                fi
+            fi
             if "${HERE}/recreate"; then
                 exit 0
             fi

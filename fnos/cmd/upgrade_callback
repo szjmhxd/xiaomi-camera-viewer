@@ -13,6 +13,14 @@ if [ -n "${TRIM_UID:-}" ] && [ -n "${TRIM_GID:-}" ]; then
 fi
 
 if [ -x "${HERE}/recreate" ]; then
-    "${HERE}/recreate" || log "upgrade_callback: recreate 返回非零（详情见 recreate.log）"
+    if image_present; then
+        "${HERE}/recreate" || log "upgrade_callback: recreate 返回非零（详情见 recreate.log）"
+    else
+        if spawn_recreate_bg; then
+            log "本地缺少镜像 ${IMAGE}，已转入后台拉取并启动容器"
+        else
+            log "无法启动后台 recreate"
+        fi
+    fi
 fi
 exit 0

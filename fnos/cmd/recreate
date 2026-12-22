@@ -10,8 +10,30 @@ set -u
 HERE="$(cd "$(dirname "$0")" && pwd)"
 . "${HERE}/common.sh"
 LOG_FILE="${PKGVAR}/recreate.log"
+LOCK_FILE="${PKGVAR}/recreate.lock"
 
-log "---- recreate 开始 ----"
+# 同一时间只允许一个 recreate 在跑（安装回调 / 启动 / 配置回调可能并发触发）
+if command -v flock >/dev/null 2>&1; then
+    exec 9>"${LOCK_FILE}"
+    if ! flock -n 9; then
+        log "已有 recreate 正在执行，跳过本次"
+        exit 0
+    fi
+else
+    LOCK_DIR="${LOCK_FILE}.d"
+    if ! mkdir "${LOCK_DIR}" 2>/dev/null; then
+        if [ -n "$(find "${LOCK_DIR}" -maxdepth 0 -mmin +30 2>/dev/null || true)" ]; then
+            rm -rf "${LOCK_DIR}" 2>/dev/null || true
+            mkdir "${LOCK_DIR}" 2>/dev/null || { log "已有 recreate 正在执行，跳过本次"; exit 0; }
+        else
+            log "已有 recreate 正在执行，跳过本次"
+            exit 0
+        fi
+    fi
+    trap 'rmdir "${LOCK_DIR}" 2>/dev/null || true' EXIT
+fi
+
+log "---- recreate 开始（$(id -un 2>/dev/null || echo '?')）----"
 
 # 1) 解析并持久化授权目录
 if [ -x "${HERE}/sync_env" ]; then
@@ -68,30 +90,39 @@ if [ -n "${exists}" ] && [ "${saved_sig}" = "${sig}" ]; then
 fi
 
 # 4) 镜像不存在时拉取：直连 ghcr 失败自动尝试国内加速源，拉完打回原名
+pull_with_timeout() {
+    local secs="$1" ref="$2"
+    : > "${PKGVAR}/pull.log" 2>/dev/null || true
+    log "开始拉取镜像: ${ref}（单次最长 ${secs}s，详细进度见 ${PKGVAR}/pull.log）"
+    if command -v timeout >/dev/null 2>&1; then
+        timeout "${secs}" docker pull "${ref}" >>"${PKGVAR}/pull.log" 2>&1
+    else
+        docker pull "${ref}" >>"${PKGVAR}/pull.log" 2>&1
+    fi
+}
+
 ensure_image() {
     if docker image inspect "${IMAGE}" >/dev/null 2>&1; then
+        log "本地已有镜像: ${IMAGE}"
         return 0
     fi
-    local refs=("${IMAGE}") suffix
+    local refs=("${IMAGE}") secs_list=("60") suffix
     case "${IMAGE}" in
         ghcr.io/*)
             suffix="${IMAGE#ghcr.io/}"
             refs+=("ghcr.1ms.run/${suffix}" "ghcr.nju.edu.cn/${suffix}" "ghcr.m.daocloud.io/${suffix}")
+            secs_list+=("900" "900" "900")
             ;;
     esac
-    local ref
-    for ref in "${refs[@]}"; do
-        log "拉取镜像: ${ref}"
-        if command -v timeout >/dev/null 2>&1; then
-            if timeout 300 docker pull "${ref}" >>"${LOG_FILE}" 2>&1; then
-                [ "${ref}" != "${IMAGE}" ] && docker tag "${ref}" "${IMAGE}" >>"${LOG_FILE}" 2>&1 || true
-                return 0
+    local i ref
+    for i in "${!refs[@]}"; do
+        ref="${refs[$i]}"
+        if pull_with_timeout "${secs_list[$i]}" "${ref}"; then
+            if [ "${ref}" != "${IMAGE}" ]; then
+                docker tag "${ref}" "${IMAGE}" >>"${LOG_FILE}" 2>&1 || true
             fi
-        else
-            if docker pull "${ref}" >>"${LOG_FILE}" 2>&1; then
-                [ "${ref}" != "${IMAGE}" ] && docker tag "${ref}" "${IMAGE}" >>"${LOG_FILE}" 2>&1 || true
-                return 0
-            fi
+            log "镜像拉取成功: ${ref} -> ${IMAGE}"
+            return 0
         fi
         log "拉取失败: ${ref}"
     done

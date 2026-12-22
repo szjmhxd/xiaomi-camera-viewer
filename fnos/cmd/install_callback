@@ -13,8 +13,17 @@ if [ -n "${TRIM_UID:-}" ] && [ -n "${TRIM_GID:-}" ]; then
 fi
 
 if [ -x "${HERE}/recreate" ]; then
-    if ! "${HERE}/recreate"; then
-        log "install_callback: 容器首次启动失败（详情见 recreate.log），应用中心启动时会再次尝试"
+    if image_present; then
+        if ! "${HERE}/recreate"; then
+            log "install_callback: 容器首次启动失败（详情见 recreate.log），应用中心启动时会再次尝试"
+        fi
+    else
+        # 首次安装通常还没有本地镜像：后台拉取并启动，避免安装弹窗长时间停在「安装中」
+        if spawn_recreate_bg; then
+            log "本地缺少镜像 ${IMAGE}，已转入后台拉取并启动容器"
+        else
+            log "无法启动后台 recreate"
+        fi
     fi
 fi
 

@@ -3,36 +3,31 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<meta name="theme-color" content="#0a0c0f">
+<meta name="color-scheme" content="light dark">
+<meta name="theme-color" content="#f2f2f7" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#000000" media="(prefers-color-scheme: dark)">
 <title>摄像头回放台</title>
-<script>
-/* 首屏前应用配色，避免闪一下默认色 */
-try {
-  var t = localStorage.getItem("cam.theme");
-  if (t) document.documentElement.dataset.theme = t;
-} catch (e) {}
-</script>
 <link rel="stylesheet" href="/static/style.css">
-<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><text y='26' font-size='26'>📹</text></svg>">
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='8' fill='%23007aff'/><rect x='6' y='10' width='13' height='12' rx='3' fill='%23fff'/><path d='M19 13.5l7-4v11l-7-4z' fill='%23fff'/></svg>">
 </head>
 <body>
 
 <div class="app">
 
-  <aside class="side" id="side">
+  <aside class="side" id="side" aria-label="日期与录像库">
     <div class="brand">
       <div class="brand-dot" aria-hidden="true">
-        <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor"
+        <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor"
              stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
           <rect x="2" y="6" width="13" height="12" rx="2.5"/>
           <path d="M15 10.5l6-3.5v10l-6-3.5"/>
         </svg>
       </div>
       <div class="brand-txt">
-        <b>回放台</b>
+        <b>摄像头回放台</b>
         <span id="camName">读取中…</span>
       </div>
-      <button class="icon-btn only-mobile" id="btnSideClose" title="收起">✕</button>
+      <button class="icon-btn only-mobile" id="btnSideClose" title="收起" aria-label="收起日期列表">✕</button>
     </div>
 
     <div class="side-stat" id="sideStat"></div>
@@ -40,11 +35,12 @@ try {
     <div class="side-filter">
       <div class="side-title">录像日期</div>
       <div class="day-search">
-        <span>🔍</span>
-        <input id="daySearch" type="text" placeholder="筛选：11-1 / 11-19" autocomplete="off" spellcheck="false">
-        <button class="clear-btn" id="daySearchClear" title="清空" hidden>✕</button>
+        <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2"
+             stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+        <input id="daySearch" type="text" placeholder="筛选：11-1 / 11-19" autocomplete="off" spellcheck="false" aria-label="筛选录像日期">
+        <button class="clear-btn" id="daySearchClear" title="清空" aria-label="清空筛选" hidden>✕</button>
       </div>
-      <div class="chips" id="dayChips">
+      <div class="chips" id="dayChips" role="group" aria-label="日期范围">
         <button class="chip on" data-f="all">全部</button>
         <button class="chip" data-f="7">近 7 天</button>
         <button class="chip" data-f="30">近 30 天</button>
@@ -67,19 +63,22 @@ try {
   <main class="main">
 
     <header class="topbar">
-      <button class="icon-btn only-mobile" id="btnSideOpen" title="日期列表">☰</button>
+      <button class="icon-btn only-mobile" id="btnSideOpen" title="日期列表" aria-label="打开日期列表">☰</button>
       <div class="day-title">
         <h1 id="dayLabel">—</h1>
         <span id="dayMeta"></span>
       </div>
       <div class="top-right">
         <button class="folder-btn" id="btnFolder" title="更换录像文件夹">
-          <span class="f-ico">📁</span>
+          <svg class="f-ico" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor"
+               stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7Z"/>
+          </svg>
           <span class="f-name" id="folderName">选择文件夹</span>
         </button>
         <label class="jump">
-          <span>定位</span>
-          <input id="jumpTime" type="text" placeholder="16:20" autocomplete="off" spellcheck="false">
+          <span>跳转</span>
+          <input id="jumpTime" type="text" placeholder="16:20" autocomplete="off" spellcheck="false" aria-label="跳转到时间">
         </label>
         <div class="enc-wrap">
           <button class="enc-btn" id="btnEncoder" type="button" title="选择视频转码方式"
@@ -102,20 +101,19 @@ try {
             <p class="enc-note">选择会立即保存，新播放的片段和导出视频使用该方式；硬件模式会同时启用硬件解码，失败时自动回退到软件解码或 CPU。</p>
           </div>
         </div>
-        <div class="theme-wrap">
-          <button class="icon-btn" id="btnTheme" title="配色">
-            <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor"
-                 stroke-width="1.8" stroke-linecap="round">
-              <circle cx="12" cy="12" r="8.6"/>
-              <path d="M12 3.4a8.6 8.6 0 000 17.2z" fill="currentColor" stroke="none" opacity=".55"/>
-            </svg>
-          </button>
-          <div class="theme-pop" id="themePop" hidden>
-            <div class="theme-pop-title">界面配色</div>
-            <div class="theme-grid" id="themeGrid"></div>
-          </div>
-        </div>
-        <button class="icon-btn" id="btnExport" title="导出为单个 mp4">⤓</button>
+        <button class="icon-btn" id="btnStandalone" title="在新页面独立打开回放台" aria-label="独立页面打开">
+          <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor"
+               stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M14 4h6v6"/><path d="M20 4 10 14"/>
+            <path d="M19 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1h5"/>
+          </svg>
+        </button>
+        <button class="icon-btn" id="btnExport" title="导出为单个 mp4" aria-label="导出视频">
+          <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor"
+               stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M12 3v12"/><path d="m7 10 5 5 5-5"/><path d="M4 20h16"/>
+          </svg>
+        </button>
       </div>
     </header>
 
@@ -123,7 +121,7 @@ try {
       <div class="player" id="player">
         <video id="video" playsinline preload="auto" muted></video>
         <img class="player-cover hide" id="playerCover" alt="" draggable="false">
-        <button class="player-bigplay hide" id="playerBigPlay" title="播放">▶</button>
+        <button class="player-bigplay hide" id="playerBigPlay" title="播放" aria-label="播放">▶</button>
         <div class="player-hint hide" id="playerHint"></div>
 
         <div class="player-msg" id="playerMsg">
@@ -139,36 +137,55 @@ try {
     <section class="mobile-info">
       <div class="mi-day" id="miDate">—</div>
       <ul class="mi-facts" id="miFacts"></ul>
-      <p class="mi-tip">点时间轴任意位置开始播放<br>落在空档会自动跳到下一段有录像的位置</p>
+      <p class="mi-tip">点按或拖动时间轴定位，空档同样可以选<br>双指捏合 / 滚轮缩放时间轴，精确定位到秒</p>
     </section>
 
-    <section class="timeline-wrap">
+    <section class="timeline-wrap" aria-label="录像时间轴">
       <div class="tl-head">
-        <div class="tl-clock" id="tlClock">--:--:--</div>
-        <div class="tl-gap" id="tlGap"></div>
+        <div class="tl-now">
+          <div class="tl-clock" id="tlClock">--:--:--</div>
+          <div class="tl-gap" id="tlGap">选择录像开始回放</div>
+        </div>
+        <div class="tl-tools" role="group" aria-label="时间轴缩放">
+          <button class="tl-btn" id="tlZoomOut" type="button" title="缩小时间轴 (−)" aria-label="缩小时间轴">−</button>
+          <button class="tl-span" id="tlZoomLabel" type="button" title="点击恢复全天视图">24 小时</button>
+          <button class="tl-btn" id="tlZoomIn" type="button" title="放大时间轴 (+)" aria-label="放大时间轴">＋</button>
+          <button class="tl-btn tl-fit" id="tlFit" type="button" title="显示全天 (0)" aria-label="显示全天">全天</button>
+        </div>
       </div>
 
-      <div class="timeline" id="timeline">
+      <div class="timeline" id="timeline" role="slider" tabindex="0"
+           aria-label="录像时间轴，方向键定位，加减号缩放" aria-valuemin="0" aria-valuemax="86399" aria-valuenow="0">
         <canvas id="tlCanvas"></canvas>
-        <div class="tl-cursor" id="tlCursor"></div>
-        <div class="tl-hover" id="tlHover"><span class="tl-hover-time"></span></div>
+        <div class="tl-hover" id="tlHover"><b></b><span class="tl-hover-tag"></span></div>
+        <div class="tl-cursor" id="tlCursor" aria-hidden="true"><span class="tl-cursor-knob"></span></div>
       </div>
 
-      <div class="tl-scale" id="tlScale"></div>
+      <div class="tl-overview" id="tlOverview" hidden title="全天概览：拖动窗口平移时间轴">
+        <canvas id="tlOverviewCanvas"></canvas>
+        <div class="tl-window" id="tlWindow"></div>
+      </div>
+
+      <div class="tl-scale" id="tlScale" aria-hidden="true"></div>
+      <div class="tl-help">滚轮缩放 · Shift 拖动平移 · 双击放大 · 空格播放</div>
     </section>
 
     <section class="controls">
-      <div class="ctrl-group">
-        <button class="icon-btn" id="btnPrev" title="上一段 (←)">⏮</button>
-        <button class="icon-btn" id="btnBack10" title="后退 10 秒 (J)">↺10</button>
-        <button class="play-btn" id="btnPlay" title="播放/暂停 (空格)">▶</button>
-        <button class="icon-btn" id="btnFwd10" title="前进 10 秒 (L)">10↻</button>
-        <button class="icon-btn" id="btnNext" title="下一段 (→)">⏭</button>
+      <div class="ctrl-group transport">
+        <button class="icon-btn" id="btnPrev" title="上一段 (←)" aria-label="上一段">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor" aria-hidden="true"><path d="M6 5h2v14H6zM20 5.5v13L9.5 12z"/></svg>
+        </button>
+        <button class="icon-btn skip-btn" id="btnBack10" title="后退 10 秒 (J)" aria-label="后退 10 秒">−10</button>
+        <button class="play-btn" id="btnPlay" title="播放/暂停 (空格)" aria-label="播放">▶</button>
+        <button class="icon-btn skip-btn" id="btnFwd10" title="前进 10 秒 (L)" aria-label="前进 10 秒">+10</button>
+        <button class="icon-btn" id="btnNext" title="下一段 (→)" aria-label="下一段">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor" aria-hidden="true"><path d="M16 5h2v14h-2zM4 5.5v13L14.5 12z"/></svg>
+        </button>
       </div>
 
-      <div class="ctrl-group">
+      <div class="ctrl-group extras">
         <label class="rate-box" title="播放倍速">
-          <select id="rateSel" class="rate-sel">
+          <select id="rateSel" class="rate-sel" aria-label="播放倍速">
             <option value="0.5">0.5×</option>
             <option value="1" selected>1×</option>
             <option value="2">2×</option>
@@ -176,7 +193,7 @@ try {
             <option value="8">8×</option>
           </select>
         </label>
-        <button class="pill on" id="btnMute" title="声音 (M)">🔇</button>
+        <button class="pill on" id="btnMute" title="已静音，点击开启声音 (M)">已静音</button>
         <button class="pill" id="btnShot" title="截图存 PNG">截图</button>
         <button class="pill" id="btnFull" title="全屏 (F)">全屏</button>
       </div>
@@ -187,10 +204,10 @@ try {
 
 <!-- 选择文件夹 -->
 <div class="modal-mask" id="fsModal" hidden>
-  <div class="modal fs-modal">
+  <div class="modal fs-modal" role="dialog" aria-modal="true" aria-labelledby="fsTitle">
     <header class="fs-head">
-      <h3>选择录像文件夹</h3>
-      <button class="icon-btn" id="fsClose" title="关闭">✕</button>
+      <h3 id="fsTitle">选择录像文件夹</h3>
+      <button class="icon-btn" id="fsClose" title="关闭" aria-label="关闭">✕</button>
     </header>
 
     <p class="fs-note" id="fsNote">下面列的是<strong>运行服务的那台电脑</strong>上的磁盘；手机连同一网络时，选的也是这些盘。</p>
@@ -198,8 +215,8 @@ try {
     <div class="fs-drives" id="fsDrives"></div>
 
     <div class="fs-pathbar">
-      <button class="icon-btn" id="fsUp" title="上一级">↑</button>
-      <input id="fsPath" readonly spellcheck="false">
+      <button class="icon-btn" id="fsUp" title="上一级" aria-label="上一级">↑</button>
+      <input id="fsPath" readonly spellcheck="false" aria-label="当前路径">
     </div>
 
     <div class="fs-list" id="fsList"></div>
@@ -208,7 +225,7 @@ try {
 
     <div class="fs-extra">
       <div class="fs-extra-row">
-        <button class="ghost-btn" id="fsUploadBtn">⬆ 上传本机视频</button>
+        <button class="ghost-btn" id="fsUploadBtn">上传本机视频</button>
         <input id="fsUploadInput" type="file" accept="video/*,.mp4,.mov,.m4v,.mkv,.avi" multiple hidden>
         <span class="fs-upload-state" id="fsUploadState"></span>
       </div>

@@ -19,15 +19,18 @@
     daySearch: $("#daySearch"), daySearchClear: $("#daySearchClear"),
     dayChips: $("#dayChips"), filterCount: $("#filterCount"),
     folderName: $("#folderName"),
-    tl: $("#timeline"), canvas: $("#tlCanvas"),
+    tl: $("#timeline"), canvas: $("#tlCanvas"), overview: $("#tlOverview"),
+    overviewCanvas: $("#tlOverviewCanvas"), tlWindow: $("#tlWindow"),
     cursor: $("#tlCursor"), hover: $("#tlHover"),
     tlClock: $("#tlClock"), tlGap: $("#tlGap"), tlScale: $("#tlScale"),
+    tlZoomIn: $("#tlZoomIn"), tlZoomOut: $("#tlZoomOut"),
+    tlZoomLabel: $("#tlZoomLabel"), tlFit: $("#tlFit"),
     jump: $("#jumpTime"),
     play: $("#btnPlay"), prev: $("#btnPrev"), next: $("#btnNext"),
     back10: $("#btnBack10"), fwd10: $("#btnFwd10"),
     rateSel: $("#rateSel"),
     mute: $("#btnMute"), shot: $("#btnShot"),
-    full: $("#btnFull"), exportBtn: $("#btnExport"),
+    full: $("#btnFull"), exportBtn: $("#btnExport"), standalone: $("#btnStandalone"),
     refresh: $("#btnRefresh"), folder2: $("#btnFolder2"), folder: $("#btnFolder"),
     side: $("#side"), sideOpen: $("#btnSideOpen"), sideClose: $("#btnSideClose"),
     // 文件夹选择器
@@ -37,8 +40,6 @@
     fsHint: $("#fsHint"), fsOk: $("#fsOk"), fsCancel: $("#fsCancel"), fsClose: $("#fsClose"),
     fsUploadBtn: $("#fsUploadBtn"), fsUploadInput: $("#fsUploadInput"),
     fsUploadState: $("#fsUploadState"), fsNet: $("#fsNet"),
-    // 配色
-    themeBtn: $("#btnTheme"), themePop: $("#themePop"), themeGrid: $("#themeGrid"),
     // 转码方式
     encBtn: $("#btnEncoder"), encBtnText: $("#encoderBtnText"),
     encPop: $("#encoderPop"), encStatus: $("#encoderStatus"),
@@ -64,6 +65,10 @@
     pending: null,    // 已定位但还没起播：{ i, off }，点播放时才真正加载
     fs: { path: "", dirs: [], selected: -1 },
     busy: false,
+    // 时间轴：view 是当前可见时间窗（秒），支持 1 分钟 ~ 24 小时缩放
+    view: { s: 0, e: DAY },
+    tlPos: 0,         // 游标所在绝对秒（空档处也可停留）
+    gapPos: null,     // 游标停在无录像空档时的绝对秒；位于片段内时为 null
   };
 
   /* ----------------------------- 小工具 ----------------------------- */
@@ -345,6 +350,9 @@
     S.idx = -1;
     S.origin = 0;
     S.retries = 0;
+    S.gapPos = null;
+    S.tlPos = 0;
+    S.view = { s: 0, e: DAY };
 
     const total = data.segments.reduce((a, s) => a + s.sz, 0);
     const hours = (data.seconds / 3600).toFixed(1);
@@ -356,11 +364,13 @@
       `<li>${data.count} 段</li><li>${hours} 小时</li><li>${humanSize(total)}</li>`;
 
     drawTimeline();
+    updateZoomUi();
     if (!S.segs.length) {
       el.msgSpin.classList.add("off");
       el.msgText.textContent = "这一天没有可播放的片段";
       el.tlClock.textContent = "--:--:--";
       el.tlGap.textContent = "";
+      el.cursor.hidden = true;
       return;
     }
     const posKey = `cam.pos.${S.folder || "default"}.${date}`;
@@ -392,16 +402,77 @@
     return res;
   }
 
+  function gapStatus(T) {
+    const j = nextAfter(T);
+    if (j >= 0) {
+      const gap = S.segs[j].s - T;
+      const mins = gap >= 60 ? `（${Math.round(gap / 60)} 分钟后）` : "";
+      return `此处无录像 · 下一段 ${hms(S.segs[j].s)}${mins}`;
+    }
+    let prev = null;
+    for (let i = S.segs.length - 1; i >= 0; i--) {
+      if (S.segs[i].s <= T) { prev = S.segs[i]; break; }
+    }
+    if (!prev) prev = S.segs[S.segs.length - 1];
+    return prev ? `此处无录像 · 上一段结束于 ${hms(prev.s + prev.t)}` : "此处无录像";
+  }
+
+  /* 拖动 / 定位预览：只移动游标和时间文字，不触发加载与转码 */
+  function previewAt(T) {
+    if (!S.segs.length) return;
+    T = Math.max(0, Math.min(DAY - 1, T));
+    S.tlPos = T;
+    el.cursor.hidden = false;
+    el.tlClock.textContent = hms(T);
+    el.osd.textContent = S.date ? `${S.date} ${hms(T)}` : hms(T);
+    paintCursor(T);
+    const i = indexAt(T);
+    if (i >= 0) {
+      const seg = S.segs[i];
+      el.tlGap.textContent =
+        `片段内 ${hms(Math.max(0, T - seg.s))} / ${hms(seg.t)}${seg.cached ? " · 已缓存" : ""}`;
+    } else {
+      el.tlGap.textContent = gapStatus(T);
+    }
+  }
+
+  /* 落在没有录像的空档：游标停在这里并给出最近片段提示，不强行跳到别处。
+   * 后续点播放 / 下一段 / 前进 10 秒时再按最近片段继续。 */
+  function positionEmpty(T) {
+    T = Math.max(0, Math.min(DAY - 1, T));
+    S.gapPos = T;
+    S.tlPos = T;
+    previewAt(T);
+    if (S.playing) {
+      try { el.video.pause(); } catch (_) {}
+      S.playing = false;
+      updatePlayBtn();
+    }
+    el.badge.classList.remove("show");
+    idleHint(gapStatus(T));
+  }
+
   async function seekTo(T, autoplay) {
     if (!S.segs.length) return;
     T = Math.max(0, Math.min(DAY - 1, T));
     const i = indexAt(T);
-    if (i >= 0) return startSeg(i, T - S.segs[i].s, autoplay !== false);
+    if (i >= 0) {
+      S.gapPos = null;
+      S.tlPos = T;
+      return startSeg(i, T - S.segs[i].s, autoplay !== false);
+    }
+    positionEmpty(T);
+  }
+
+  /* 从空档继续播放：优先后续最近一段，否则回到最后一段 */
+  function resumeFromGap() {
+    if (S.gapPos == null || !S.segs.length) return false;
+    const T = S.gapPos;
     const j = nextAfter(T);
-    if (j < 0) return toast("此后没有录像了");
-    const gap = S.segs[j].s - T;
-    if (gap > 30) toast(`跳过 ${Math.round(gap / 60)} 分钟空档`, 1500);
-    return startSeg(j, 0, autoplay !== false);
+    if (j >= 0) { startSeg(j, 0, true); return true; }
+    const last = S.segs.length - 1;
+    startSeg(last, 0, true);
+    return true;
   }
 
   /* 冻结当前帧，避免切段时黑屏 */
@@ -452,6 +523,8 @@
     if (i < 0 || i >= S.segs.length) return;
     const seg = S.segs[i];
     off = Math.max(0, Math.min(off || 0, Math.max(0, seg.t - 0.3)));
+    S.gapPos = null;
+    S.tlPos = seg.s + off;
 
     // 只定位、不播放：不请求 /api/stream，避免为了显示一帧就启动一次转码
     if (!autoplay) {
@@ -551,20 +624,36 @@
   }
 
   function currentAbs() {
-    if (S.idx < 0) return 0;
+    if (S.gapPos != null) return S.gapPos;
+    if (S.idx < 0) return S.tlPos || 0;
     const seg = S.segs[S.idx];
     const local = S.origin + (el.video.currentTime || 0);
     return seg.s + Math.max(0, Math.min(local, seg.t));
   }
 
   async function goNext() {
-    if (S.idx < 0) return;
+    if (resumeFromGap()) return;
+    if (S.idx < 0) {
+      if (S.segs.length) return startSeg(0, 0, true);
+      return;
+    }
     if (S.idx + 1 < S.segs.length) return startSeg(S.idx + 1, 0, true);
     toast("已经是最后一段");
   }
 
   async function goPrev() {
-    if (S.idx < 0) return;
+    if (S.gapPos != null) {
+      const T = S.gapPos;
+      let prev = -1;
+      for (let i = S.segs.length - 1; i >= 0; i--) {
+        if (S.segs[i].s < T) { prev = i; break; }
+      }
+      if (prev >= 0) return startSeg(prev, 0, true);
+    }
+    if (S.idx < 0) {
+      if (S.segs.length) return startSeg(0, 0, true);
+      return;
+    }
     const inSeg = (el.video.currentTime || 0) - S.origin;
     if (inSeg > 3 || S.idx === 0) return startSeg(S.idx, 0, true);
     return startSeg(S.idx - 1, 0, true);
@@ -572,7 +661,11 @@
 
   /* ----------------------------- 播放控制 --------------------------- */
   function togglePlay() {
-    if (S.idx < 0) return;
+    if (S.gapPos != null) { resumeFromGap(); return; }
+    if (S.idx < 0) {
+      if (S.segs.length) startSeg(0, 0, true);
+      return;
+    }
     if (S.pending) {                    // 停在封面：第一次点播放才真正加载
       const p = S.pending;
       S.pending = null;
@@ -590,6 +683,7 @@
   function updatePlayBtn() {
     el.play.textContent = S.playing ? "⏸" : "▶";
     el.play.title = S.playing ? "暂停 (空格)" : "播放 (空格)";
+    el.play.setAttribute("aria-label", S.playing ? "暂停" : "播放");
   }
 
   function updateBadge() {
@@ -610,8 +704,11 @@
   function updateClock() {
     if (S.idx < 0) return;
     const t = currentAbs();
+    S.tlPos = t;
     el.tlClock.textContent = hms(t);
     el.osd.textContent = `${S.date} ${hms(t)}`;
+    if (S.playing && S.gapPos == null) followCursor(t);
+    el.cursor.hidden = false;
     paintCursor(t);
 
     const seg = S.segs[S.idx];
@@ -628,10 +725,145 @@
   }
 
   /* ------------------------------ 时间轴 ---------------------------- */
-  /* 颜色全部从 CSS 变量读，切换主题时重画即可跟着变 */
+  /* 颜色从 CSS 变量读，跟随系统浅色 / 深色；时间轴支持 1 分钟 ~ 24 小时缩放 */
+  const MIN_SPAN = 60;
+  const ZOOM_STEPS = [DAY, 43200, 21600, 10800, 7200, 3600, 1800, 900, 300, 60];
+  const TICK_STEPS = [60, 300, 900, 1800, 3600, 7200, 10800, 14400, 21600, 43200, 86400];
+  const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+
   function cssVar(name, fallback) {
     const v = getComputedStyle(document.documentElement).getPropertyValue(name).trim();
     return v || fallback;
+  }
+
+  function viewSpan() { return S.view.e - S.view.s; }
+
+  function spanLabel(span) {
+    if (span >= DAY - 1) return "24 小时";
+    const mins = span / 60;
+    if (mins >= 60) {
+      const hrs = mins / 60;
+      return `${Number.isInteger(hrs) ? hrs : hrs.toFixed(1)} 小时`;
+    }
+    return `${Math.round(mins)} 分钟`;
+  }
+
+  function pickTickStep(span) {
+    for (const st of TICK_STEPS) if (span / st <= 8) return st;
+    return 86400;
+  }
+
+  function tlXToSec(clientX) {
+    const r = el.tl.getBoundingClientRect();
+    const frac = clamp((clientX - r.left) / Math.max(1, r.width), 0, 1);
+    return S.view.s + frac * viewSpan();
+  }
+
+  function setView(start, span) {
+    span = clamp(span, MIN_SPAN, DAY);
+    start = clamp(start, 0, DAY - span);
+    S.view = { s: start, e: start + span };
+    drawTimeline();
+    updateZoomUi();
+    paintCursor(S.tlPos || currentAbs());
+  }
+
+  function currentAnchor() {
+    const t = S.gapPos != null ? S.gapPos : (S.idx >= 0 ? currentAbs() : S.tlPos);
+    if (t >= S.view.s && t <= S.view.e) return t;
+    return (S.view.s + S.view.e) / 2;
+  }
+
+  function zoomToSpan(targetSpan, anchor) {
+    targetSpan = clamp(targetSpan, MIN_SPAN, DAY);
+    if (anchor == null || !isFinite(anchor)) anchor = currentAnchor();
+    const span = viewSpan();
+    const ratio = clamp((anchor - S.view.s) / (span || DAY), 0, 1);
+    setView(anchor - ratio * targetSpan, targetSpan);
+  }
+
+  function zoomIn(anchor) {
+    const span = viewSpan();
+    const next = ZOOM_STEPS.find((x) => x < span - 1);
+    zoomToSpan(next || MIN_SPAN, anchor);
+  }
+
+  function zoomOut(anchor) {
+    const span = viewSpan();
+    const next = ZOOM_STEPS.find((x) => x > span + 1);
+    zoomToSpan(next || DAY, anchor);
+  }
+
+  function fitDay() { setView(0, DAY); }
+
+  function followCursor(t) {
+    const span = viewSpan();
+    if (span >= DAY - 1) return;
+    const margin = span * 0.08;
+    if (t >= S.view.s + margin && t <= S.view.e - margin) return;
+    const s = clamp(t - span / 2, 0, DAY - span);
+    S.view = { s, e: s + span };
+    drawTimeline();
+    updateZoomUi();
+  }
+
+  function drawOverview() {
+    const cv = el.overviewCanvas;
+    if (!cv || !el.overview || el.overview.hidden) return;
+    const rect = el.overview.getBoundingClientRect();
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const w = Math.max(1, Math.round(rect.width * dpr));
+    const h = Math.max(1, Math.round(rect.height * dpr));
+    if (cv.width !== w || cv.height !== h) { cv.width = w; cv.height = h; }
+    const g = cv.getContext("2d");
+    g.clearRect(0, 0, w, h);
+    const cTrack = cssVar("--track", "#e9e9ee");
+    const cAccent = cssVar("--accent", "#007aff");
+    g.fillStyle = cTrack;
+    g.fillRect(0, 0, w, h);
+    const per = w / DAY;
+    const y = Math.round(h * 0.22);
+    const bh = Math.max(2, Math.round(h * 0.56));
+    for (const blk of S.blocks) {
+      const x = blk.b * per;
+      const bw = Math.max(1.2 * dpr, (blk.e - blk.b) * per);
+      g.globalAlpha = blk.cached ? 0.9 : 0.45;
+      g.fillStyle = cAccent;
+      g.fillRect(x, y, bw, bh);
+    }
+    g.globalAlpha = 1;
+    el.tlWindow.style.left = `${(S.view.s / DAY) * 100}%`;
+    el.tlWindow.style.width = `${((S.view.e - S.view.s) / DAY) * 100}%`;
+  }
+
+  function renderScale() {
+    if (!el.tlScale) return;
+    const span = viewSpan();
+    const step = pickTickStep(span);
+    const first = Math.ceil(S.view.s / step) * step;
+    const minGap = (el.tl.clientWidth || 800) < 520 ? 17 : 9;
+    const marks = [];
+    let lastPct = -999;
+    for (let t = first; t <= S.view.e + 0.001; t += step) {
+      if (t < 0 || t > DAY) continue;
+      const pct = ((t - S.view.s) / span) * 100;
+      if (pct - lastPct < minGap) continue;
+      lastPct = pct;
+      const cls = pct < 4 ? ' class="edge-start"' : pct > 96 ? ' class="edge-end"' : "";
+      marks.push(`<span${cls} style="left:${pct.toFixed(2)}%">${hm(t)}</span>`);
+    }
+    el.tlScale.innerHTML = marks.join("");
+  }
+
+  function updateZoomUi() {
+    const span = viewSpan();
+    if (el.tlZoomLabel) el.tlZoomLabel.textContent = spanLabel(span);
+    if (el.tlZoomIn) el.tlZoomIn.disabled = span <= MIN_SPAN + 0.5;
+    if (el.tlZoomOut) el.tlZoomOut.disabled = span >= DAY - 0.5;
+    if (el.tlFit) el.tlFit.disabled = span >= DAY - 0.5;
+    if (el.overview) el.overview.hidden = span >= DAY - 0.5;
+    renderScale();
+    drawOverview();
   }
 
   function drawTimeline() {
@@ -644,23 +876,27 @@
     const g = cv.getContext("2d");
     g.clearRect(0, 0, w, h);
 
-    const cTrack = cssVar("--track", "#0f1216");
-    const cLine = cssVar("--track-line", "#1c2129");
-    const cTop = cssVar("--accent-2", "#ff9a4d");
-    const cBot = cssVar("--accent", "#ff6900");
+    const cTrack = cssVar("--track", "#e9e9ee");
+    const cLine = cssVar("--track-line", "rgba(60,60,67,.14)");
+    const cAccent = cssVar("--accent", "#007aff");
 
     g.fillStyle = cTrack;
     g.fillRect(0, 0, w, h);
+
+    const span = viewSpan();
+    const per = w / span;
+    const step = pickTickStep(span);
+    const firstTick = Math.ceil(S.view.s / step) * step;
     g.strokeStyle = cLine;
-    g.lineWidth = 1;
-    for (let hr = 0; hr <= 24; hr += 2) {
-      const x = Math.round((hr / 24) * w) + 0.5;
+    g.lineWidth = Math.max(1, dpr * 0.5);
+    for (let t = firstTick; t <= S.view.e + 0.001; t += step) {
+      const x = Math.round((t - S.view.s) * per) + 0.5;
       g.beginPath(); g.moveTo(x, 0); g.lineTo(x, h); g.stroke();
     }
-    if (!S.segs.length) { S.blocks = []; return; }
+    if (!S.segs.length) { S.blocks = []; drawOverview(); return; }
 
-    // 合并相邻片段（间隔 ≤2 秒视为连续），避免 1 分钟碎片画成 0.75px。
-    // 已缓存与未缓存的块分开画：缓存过的更亮，一眼能看出哪些能秒开。
+    // 合并相邻片段（间隔 ≤2 秒视为连续），避免 1 分钟碎片画成一条细线。
+    // 已缓存与未缓存的块用不同透明度：缓存过的更亮，一眼能看出哪些能秒开。
     const blocks = [];
     let cur = null;
     for (const s of S.segs) {
@@ -671,83 +907,217 @@
     }
     S.blocks = blocks;
 
-    const per = w / DAY;
-    const y = Math.round(h * 0.2);
-    const bh = Math.round(h * 0.6);
+    const y = Math.round(h * 0.24);
+    const bh = Math.round(h * 0.52);
+    g.fillStyle = cAccent;
     for (const blk of blocks) {
-      const x = blk.b * per;
-      const bw = Math.max(1.5 * dpr, (blk.e - blk.b) * per);
-      const grad = g.createLinearGradient(0, y, 0, y + bh);
-      grad.addColorStop(0, cTop);
-      grad.addColorStop(1, cBot);
-      g.globalAlpha = blk.cached ? 1 : 0.45;
-      g.fillStyle = grad;
+      if (blk.e < S.view.s || blk.b > S.view.e) continue;
+      const x = Math.max(0, (blk.b - S.view.s) * per);
+      const xe = Math.min(w, (blk.e - S.view.s) * per);
+      const bw = Math.max(1.5 * dpr, xe - x);
+      g.globalAlpha = blk.cached ? 0.95 : 0.42;
       g.beginPath();
-      if (g.roundRect) g.roundRect(x, y, bw, bh, Math.min(3 * dpr, bw / 2));
+      const rad = Math.min(3 * dpr, bw / 2, bh / 2);
+      if (g.roundRect) g.roundRect(x, y, bw, bh, rad);
       else g.rect(x, y, bw, bh);
       g.fill();
     }
     g.globalAlpha = 1;
+    drawOverview();
   }
 
   function paintCursor(absSec) {
     const w = el.tl.clientWidth;
-    el.cursor.style.transform = `translateX(${(absSec / DAY) * w}px)`;
+    const span = viewSpan();
+    if (absSec < S.view.s || absSec > S.view.e) {
+      el.cursor.hidden = true;
+      return;
+    }
+    el.cursor.hidden = false;
+    const x = clamp(((absSec - S.view.s) / span) * w, 0, w);
+    el.cursor.style.transform = `translateX(${x}px)`;
+    el.tl.setAttribute("aria-valuenow", String(Math.round(absSec)));
   }
 
-  function tlXToSec(clientX) {
-    const r = el.tl.getBoundingClientRect();
-    return Math.max(0, Math.min(1, (clientX - r.left) / r.width)) * DAY;
-  }
-
-  /* 空档不接受定位：点击落到没有录像的位置时不跳转，拖动经过空档时游标停住，
-   * 避免"点了个空白处却跳到半小时后"的错觉。连播跨段仍由 timeupdate 负责。 */
+  /* 时间轴交互：
+   * - 单击 / 拖动：游标跟随指针（空档也能定位），松手时若有录像立即播放，否则停在空档并提示；
+   * - Shift 拖动 / 中键拖动：平移可见时间窗；
+   * - 滚轮：以指针位置为中心缩放；触屏双指捏合同样缩放；
+   * - 双击：以该点为中心放大；拖动全天概览窗口可平移。 */
   function initTimeline() {
-    let dragging = false;
-    let lastEmptyToast = -9999;
+    const active = new Map();
+    let drag = null;      // { mode: "scrub" | "pan", ... }
+    let pinch = null;     // { dist, span, anchor }
 
-    function rejected(T) {
-      if (Math.abs(T - lastEmptyToast) > 40) {
-        lastEmptyToast = T;
-        toast("这个时间点没有录像", 1400);
-      }
+    function showHover(clientX) {
+      const r = el.tl.getBoundingClientRect();
+      const T = tlXToSec(clientX);
+      const has = indexAt(T) >= 0;
+      const px = clamp(clientX - r.left, 42, Math.max(42, r.width - 42));
+      el.hover.style.left = `${px}px`;
+      el.hover.classList.add("show");
+      el.hover.innerHTML =
+        `<b>${hms(T)}</b><span class="tl-hover-tag${has ? "" : " off"}">${has ? "有录像" : "无录像"}</span>`;
+    }
+
+    function commitScrub(T) {
+      const i = indexAt(T);
+      if (i >= 0) seekTo(T, true);
+      else positionEmpty(T);
     }
 
     el.tl.addEventListener("pointerdown", (e) => {
       if (!S.segs.length) return;
+      if (e.button === 1 || (e.button === 0 && e.shiftKey)) {
+        drag = { mode: "pan", pointerId: e.pointerId, startX: e.clientX, view: { ...S.view } };
+        el.tl.classList.add("panning");
+        try { el.tl.setPointerCapture && el.tl.setPointerCapture(e.pointerId); } catch (_) {}
+        e.preventDefault();
+        return;
+      }
+      if (e.button !== 0) return;
+      active.set(e.pointerId, e);
+      if (active.size === 2) {
+        const pts = [...active.values()];
+        const dist = Math.hypot(pts[0].clientX - pts[1].clientX, pts[0].clientY - pts[1].clientY);
+        const midX = (pts[0].clientX + pts[1].clientX) / 2;
+        pinch = { dist: Math.max(10, dist), span: viewSpan(), anchor: tlXToSec(midX) };
+        drag = null;
+        el.tl.classList.remove("scrubbing");
+        el.hover.classList.remove("show");
+        return;
+      }
+      if (active.size > 2) return;
       const T = tlXToSec(e.clientX);
-      if (indexAt(T) < 0) { rejected(T); return; }
-      dragging = true;
-      el.tl.setPointerCapture && el.tl.setPointerCapture(e.pointerId);
-      seekTo(T, true);
+      drag = { mode: "scrub", pointerId: e.pointerId, startX: e.clientX, moved: false, T };
+      el.tl.classList.add("scrubbing");
+      try { el.tl.setPointerCapture && el.tl.setPointerCapture(e.pointerId); } catch (_) {}
+      previewAt(T);
+      showHover(e.clientX);
     });
 
     el.tl.addEventListener("pointermove", (e) => {
-      const r = el.tl.getBoundingClientRect();
-      const T = tlXToSec(e.clientX);
-      const has = indexAt(T) >= 0;
-      el.hover.style.left = `${e.clientX - r.left}px`;
-      el.hover.classList.add("show");
-      el.hover.innerHTML =
-        `<b>${hms(T)}</b><span class="tl-hover-tag${has ? "" : " off"}">${has ? "有录像" : "无录像"}</span>`;
-      el.tl.classList.toggle("no-hit", !has);
-      if (dragging && has) seekTo(T, S.playing);
+      if (!S.segs.length) return;
+      if (active.has(e.pointerId)) active.set(e.pointerId, e);
+      if (pinch && active.size >= 2) {
+        const pts = [...active.values()];
+        const dist = Math.hypot(pts[0].clientX - pts[1].clientX, pts[0].clientY - pts[1].clientY);
+        zoomToSpan(pinch.span * (pinch.dist / Math.max(10, dist)), pinch.anchor);
+        return;
+      }
+      if (!drag) {
+        if (e.pointerType !== "touch") showHover(e.clientX);
+        return;
+      }
+      if (drag.pointerId !== e.pointerId) return;
+      if (drag.mode === "pan") {
+        const r = el.tl.getBoundingClientRect();
+        const dx = e.clientX - drag.startX;
+        const shift = -(dx / Math.max(1, r.width)) * (drag.view.e - drag.view.s);
+        setView(drag.view.s + shift, drag.view.e - drag.view.s);
+        return;
+      }
+      if (Math.abs(e.clientX - drag.startX) > 3) drag.moved = true;
+      drag.T = tlXToSec(e.clientX);
+      previewAt(drag.T);
+      showHover(e.clientX);
     });
 
-    const stop = () => { dragging = false; };
-    el.tl.addEventListener("pointerup", stop);
-    el.tl.addEventListener("pointercancel", stop);
+    function endPointer(e) {
+      active.delete(e.pointerId);
+      if (pinch) {
+        if (active.size < 2) pinch = null;
+        drag = null;
+        el.tl.classList.remove("scrubbing");
+        return;
+      }
+      if (!drag || drag.pointerId !== e.pointerId) return;
+      const d = drag;
+      drag = null;
+      el.tl.classList.remove("scrubbing", "panning");
+      try { el.tl.releasePointerCapture && el.tl.releasePointerCapture(e.pointerId); } catch (_) {}
+      if (e.type === "pointercancel") return;
+      if (d.mode === "scrub") {
+        const T = e.type === "pointerup" ? tlXToSec(e.clientX) : d.T;
+        commitScrub(T);
+      }
+    }
+    el.tl.addEventListener("pointerup", endPointer);
+    el.tl.addEventListener("pointercancel", endPointer);
     el.tl.addEventListener("pointerleave", () => {
-      dragging = false;
-      el.hover.classList.remove("show");
-      el.tl.classList.remove("no-hit");
+      if (!drag && !pinch) el.hover.classList.remove("show");
     });
-  }
 
-  function renderScale() {
-    const marks = [];
-    for (let hr = 0; hr <= 24; hr += 3) marks.push(`${pad(hr)}:00`);
-    el.tlScale.innerHTML = marks.map((m) => `<span>${m}</span>`).join("");
+    el.tl.addEventListener("dblclick", (e) => {
+      if (!S.segs.length) return;
+      e.preventDefault();
+      if (viewSpan() <= MIN_SPAN + 0.5) fitDay();
+      else zoomIn(tlXToSec(e.clientX));
+    });
+
+    el.tl.addEventListener("wheel", (e) => {
+      if (!S.segs.length) return;
+      e.preventDefault();
+      const r = el.tl.getBoundingClientRect();
+      if (Math.abs(e.deltaX) > Math.abs(e.deltaY)) {
+        const shift = (e.deltaX / Math.max(1, r.width)) * viewSpan();
+        setView(S.view.s + shift, viewSpan());
+        return;
+      }
+      const T = tlXToSec(e.clientX);
+      const factor = Math.exp(clamp(e.deltaY, -240, 240) * 0.0016);
+      zoomToSpan(viewSpan() * factor, T);
+    }, { passive: false });
+
+    el.tl.addEventListener("keydown", (e) => {
+      if (!S.segs.length) return;
+      const k = e.key;
+      if (k === "+" || k === "=") { e.preventDefault(); e.stopPropagation(); zoomIn(); }
+      else if (k === "-" || k === "_") { e.preventDefault(); e.stopPropagation(); zoomOut(); }
+      else if (k === "0") { e.preventDefault(); e.stopPropagation(); fitDay(); }
+      else if (k === "ArrowLeft" || k === "ArrowRight") {
+        e.preventDefault(); e.stopPropagation();
+        const dir = k === "ArrowLeft" ? -1 : 1;
+        const step = e.shiftKey ? 60 : 5;
+        commitScrub(clamp(currentAbs() + dir * step, 0, DAY - 1));
+      }
+    });
+
+    if (el.overview) {
+      let odrag = null;
+      el.overview.addEventListener("pointerdown", (e) => {
+        if (!S.segs.length || !(e.button === 0 || e.pointerType === "touch")) return;
+        const r = el.overview.getBoundingClientRect();
+        const frac = clamp((e.clientX - r.left) / Math.max(1, r.width), 0, 1);
+        const t = frac * DAY;
+        const span = viewSpan();
+        if (t >= S.view.s && t <= S.view.e) {
+          odrag = { pointerId: e.pointerId, offset: t - S.view.s };
+        } else {
+          odrag = null;
+          setView(t - span / 2, span);
+        }
+        try { el.overview.setPointerCapture(e.pointerId); } catch (_) {}
+        e.preventDefault();
+      });
+      el.overview.addEventListener("pointermove", (e) => {
+        if (!odrag || odrag.pointerId !== e.pointerId) return;
+        const r = el.overview.getBoundingClientRect();
+        const frac = clamp((e.clientX - r.left) / Math.max(1, r.width), 0, 1);
+        setView(frac * DAY - odrag.offset, viewSpan());
+      });
+      const endOverview = (e) => {
+        if (odrag && odrag.pointerId === e.pointerId) odrag = null;
+      };
+      el.overview.addEventListener("pointerup", endOverview);
+      el.overview.addEventListener("pointercancel", endOverview);
+    }
+
+    if (el.tlZoomIn) el.tlZoomIn.onclick = () => zoomIn();
+    if (el.tlZoomOut) el.tlZoomOut.onclick = () => zoomOut();
+    if (el.tlFit) el.tlFit.onclick = fitDay;
+    if (el.tlZoomLabel) el.tlZoomLabel.onclick = fitDay;
+    updateZoomUi();
   }
 
   /* --------------------------- 文件夹选择器 -------------------------- */
@@ -1111,7 +1481,6 @@
     el.encBtn.onclick = (e) => {
       e.stopPropagation();
       const open = el.encPop.hidden;
-      el.themePop.hidden = true;
       el.encPop.hidden = !open;
       el.encBtn.setAttribute("aria-expanded", String(open));
       if (open) renderEncoder();
@@ -1129,59 +1498,6 @@
     document.addEventListener("keydown", (e) => {
       if (e.key === "Escape" && !el.encPop.hidden) closeEncoderPop();
     });
-  }
-
-  /* ------------------------------- 配色 ----------------------------- */
-  const THEMES = [
-    { id: "amber",  name: "琥珀", dot: "#ff6900" },
-    { id: "aurora", name: "冰川", dot: "#2f9bff" },
-    { id: "jade",   name: "翡翠", dot: "#12b981" },
-    { id: "violet", name: "霓虹", dot: "#a259ff" },
-    { id: "rose",   name: "玫瑰", dot: "#ff3d71" },
-    { id: "paper",  name: "素白", dot: "#eef1f5" },
-  ];
-
-  function applyTheme(id, persist) {
-    const t = THEMES.find((x) => x.id === id) || THEMES[0];
-    document.documentElement.dataset.theme = t.id;
-    if (persist !== false) {
-      try { localStorage.setItem("cam.theme", t.id); } catch (_) {}
-    }
-    el.themeGrid.querySelectorAll(".theme-item").forEach((b) =>
-      b.classList.toggle("on", b.dataset.id === t.id));
-    // 时间轴是 canvas 画的，颜色得重画一遍
-    drawTimeline();
-    const meta = document.querySelector('meta[name="theme-color"]');
-    if (meta) meta.content = cssVar("--bg", "#0a0c0f");
-  }
-
-  function bindTheme() {
-    el.themeGrid.innerHTML = THEMES.map((t) => `
-      <button class="theme-item" data-id="${t.id}">
-        <span class="theme-dot" style="background:${t.dot}"></span>${t.name}
-      </button>`).join("");
-
-    el.themeGrid.onclick = (e) => {
-      const b = e.target.closest(".theme-item");
-      if (b) applyTheme(b.dataset.id);
-    };
-    el.themeBtn.onclick = (e) => {
-      e.stopPropagation();
-      if (el.encPop) closeEncoderPop();
-      el.themePop.hidden = !el.themePop.hidden;
-    };
-    document.addEventListener("click", (e) => {
-      if (el.themePop.hidden) return;
-      if (e.target instanceof Element && e.target.closest(".theme-wrap")) return;
-      el.themePop.hidden = true;
-    });
-    document.addEventListener("keydown", (e) => {
-      if (e.key === "Escape" && !el.themePop.hidden) el.themePop.hidden = true;
-    });
-
-    let saved = "";
-    try { saved = localStorage.getItem("cam.theme") || ""; } catch (_) {}
-    applyTheme(saved || "amber", false);
   }
 
   /* ------------------------------- 事件 ----------------------------- */
@@ -1252,7 +1568,7 @@
 
     el.mute.onclick = () => {
       el.video.muted = !el.video.muted;
-      el.mute.textContent = el.video.muted ? "🔇" : "🔊";
+      el.mute.textContent = el.video.muted ? "已静音" : "有声";
       el.mute.classList.toggle("on", el.video.muted);
       el.mute.title = el.video.muted ? "已静音，点击开启声音 (M)" : "有声音，点击静音 (M)";
     };
@@ -1281,14 +1597,9 @@
       const t = parseTime(el.jump.value);
       if (t == null) return toast("格式：16:20 或 16:20:30");
       if (!S.segs.length) return toast("先选一个有录像的日期");
-      if (indexAt(t) < 0) {
-        const j = nextAfter(t);
-        toast(j < 0
-          ? "这个时间点之后没有录像了"
-          : `这个时间点没有录像，下一段从 ${hms(S.segs[j].s)} 开始`, 2600);
-        return;
-      }
+      const empty = indexAt(t) < 0;
       seekTo(t, true);
+      if (empty) toast(gapStatus(t), 2600);
       el.jump.blur();
     });
 
@@ -1306,6 +1617,21 @@
     };
 
     el.exportBtn.onclick = openExport;
+
+    // 独立页面打开：带上当前日期 hash，独立部署与 /camera/ 代理子路径下都能正确落到回放台
+    el.standalone.onclick = () => {
+      const url = new URL(location.href);
+      url.hash = S.date || "";
+      const a = document.createElement("a");
+      a.href = url.href;
+      a.target = "_blank";
+      a.rel = "noopener noreferrer";
+      a.title = "独立页面打开";
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      toast("已在新页面打开回放台", 1800);
+    };
 
     el.sideOpen.onclick = () => el.side.classList.add("open");
     el.sideClose.onclick = () => el.side.classList.remove("open");
@@ -1338,7 +1664,7 @@
     let rsTimer = null;
     window.addEventListener("resize", () => {
       clearTimeout(rsTimer);
-      rsTimer = setTimeout(() => { drawTimeline(); paintCursor(currentAbs()); }, 120);
+      rsTimer = setTimeout(() => { drawTimeline(); updateZoomUi(); paintCursor(currentAbs()); }, 120);
     });
 
     window.addEventListener("beforeunload", () => {
@@ -1397,8 +1723,6 @@
   }
 
   /* ------------------------------- 启动 ----------------------------- */
-  renderScale();
-  bindTheme();
   bindEncoder();
   bindVideo();
   bindControls();
@@ -1412,7 +1736,8 @@
 
   // 调试出口：控制台可查状态、可跳转，也方便自动化验证
   window.__cam = {
-    S, seekTo, startSeg, currentAbs, selectDay, applyTheme,
+    S, seekTo, startSeg, currentAbs, selectDay, positionEmpty,
+    zoomIn, zoomOut, fitDay, setView, tlXToSec,
     openFolderPicker, fsGoto, applyFilter, pollScan, setEncoderMode,
   };
 })();

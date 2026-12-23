@@ -1,13 +1,13 @@
 {
   ".url": {
-    "xiaomi-cam-viewer.main": {
+    "cam-viewer.main": {
       "title": "摄像头回放台",
       "icon": "images/icon_{0}.png",
       "type": "iframe",
       "protocol": "",
-      "gatewayPrefix": "/app/xiaomi-cam-viewer",
+      "gatewayPrefix": "/app/cam-viewer",
       "gatewaySocket": "app.sock",
-      "url": "/app/xiaomi-cam-viewer",
+      "url": "/app/cam-viewer",
       "allUsers": true
     }
   }

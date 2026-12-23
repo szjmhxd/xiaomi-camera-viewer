@@ -5,7 +5,7 @@
 #   ./fnos/build.sh --platform both              # 同时产出 x86 / arm
 #   ./fnos/build.sh --version 1.6.0
 #
-# 产物：仓库根目录 dist/xiaomi-cam-viewer_<version>.fpk 与 SHA256SUMS.txt
+# 产物：仓库根目录 dist/cam-viewer_<version>.fpk 与 SHA256SUMS.txt
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"

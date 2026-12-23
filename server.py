@@ -46,7 +46,7 @@ VERSION = "1.8.0"
 
 
 def base_path() -> str:
-    """统一网关子路径前缀（如 /app/xiaomi-cam-viewer）；独立运行时为空。"""
+    """统一网关子路径前缀（如 /app/cam-viewer）；独立运行时为空。"""
     raw = os.environ.get("CAM_BASE_PATH", "").strip()
     if not raw or raw == "/":
         return ""

@@ -2,10 +2,10 @@
 # 飞牛 fnOS 生命周期脚本公共变量与函数（由各 cmd 脚本 source）
 # 1.6.0 起为原生 Python 运行：不再拉取 / 运行 Docker 镜像，
 # 直接使用宿主机 python3 启动 server.py，ffmpeg 优先复用飞牛影视内置版本。
-# 约定：appname 保持 xiaomi-cam-viewer，升级覆盖安装不丢数据。
+# 约定：appname 保持 cam-viewer 与开发者中心包名一致，升级覆盖安装不丢数据。
 set -u
 
-APPNAME="${TRIM_APPNAME:-xiaomi-cam-viewer}"
+APPNAME="${TRIM_APPNAME:-cam-viewer}"
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 if [ -n "${TRIM_APPDEST:-}" ]; then

@@ -99,7 +99,7 @@
     return `${y}${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
   };
 
-  // 兼容根路径、飞牛统一网关子路径（/app/xiaomi-cam-viewer/）与小管家代理（/camera/）
+  // 兼容根路径、飞牛统一网关子路径（/app/cam-viewer/）与小管家代理（/camera/）
   const url = (path) => new URL(String(path || "").replace(/^\.\//, "").replace(/^\/+/, ""), document.baseURI).toString();
   const api = async (path, opts) => {
     const r = await fetch(url(path), opts);

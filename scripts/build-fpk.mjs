@@ -20,7 +20,7 @@
  *   - 同一版本支持 all / x86 / arm / both 平台参数，并输出 SHA256SUMS.txt
  *
  * 用法：
- *   node scripts/build-fpk.mjs                 # 默认 platform=all，产物 xiaomi-cam-viewer_<ver>.fpk
+ *   node scripts/build-fpk.mjs                 # 默认 platform=all，产物 cam-viewer_<ver>.fpk
  *   node scripts/build-fpk.mjs --platform x86  # x86 专用包
  *   node scripts/build-fpk.mjs --platform arm
  *   node scripts/build-fpk.mjs --platform both # 同时产出 x86 / arm
@@ -51,7 +51,7 @@ function manifestValue(name) {
   const m = baseManifest.match(new RegExp(`^${name}\\s*=\\s*(.+)$`, 'm'));
   return m ? m[1].trim() : '';
 }
-const APPNAME = manifestValue('appname') || 'xiaomi-cam-viewer';
+const APPNAME = manifestValue('appname') || 'cam-viewer';
 const versionArg = arg('version', '') || manifestValue('version');
 if (!/^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$/.test(versionArg)) {
   console.error(`[build-fpk] 版本号不合法：${versionArg}`);

@@ -117,10 +117,10 @@ docker compose up -d
 镜像由 GitHub Actions 构建（amd64 + arm64），推 tag 或改主分支都会触发。**首次构建完成后，需要到 GitHub 仓库的 Packages 页面把镜像可见性改成 public**，否则 NAS 拉取会返回 401。不想用现成镜像就本地构建：
 
 ```bash
-docker build -t xiaomi-camera-viewer:1.9.0 .
+docker build -t xiaomi-camera-viewer:1.10.0 .
 ```
 
-然后把 compose 里的 `image:` 换成 `xiaomi-camera-viewer:1.9.0`，或改成 `build: .`。
+然后把 compose 里的 `image:` 换成 `xiaomi-camera-viewer:1.10.0`，或改成 `build: .`。
 
 ### 国内拉取镜像（ghcr.io 被重置）
 
@@ -140,12 +140,12 @@ curl -sI https://ghcr.m.daocloud.io/v2/ | head -1
 
 ```bash
 # 1) 拉
-docker pull ghcr.1ms.run/szjmhxd/xiaomi-camera-viewer:1.9.0
-#    或 docker pull ghcr.nju.edu.cn/szjmhxd/xiaomi-camera-viewer:1.9.0
+docker pull ghcr.1ms.run/szjmhxd/xiaomi-camera-viewer:1.10.0
+#    或 docker pull ghcr.nju.edu.cn/szjmhxd/xiaomi-camera-viewer:1.10.0
 
 # 2) 打回原名（关键，否则 compose 认不到）
-docker tag ghcr.1ms.run/szjmhxd/xiaomi-camera-viewer:1.9.0 \
-           ghcr.io/szjmhxd/xiaomi-camera-viewer:1.9.0
+docker tag ghcr.1ms.run/szjmhxd/xiaomi-camera-viewer:1.10.0 \
+           ghcr.io/szjmhxd/xiaomi-camera-viewer:1.10.0
 
 # 3) 直接起，本地已有镜像就不会再去拉
 docker compose up -d
@@ -194,9 +194,9 @@ docker compose up -d
 ### 打包（零依赖 Node，不需要 fnpack）
 
 ```bash
-node scripts/build-fpk.mjs                 # 默认 platform=all → dist/cam-viewer_1.9.0.fpk，并生成 dist/fnpack-src/
+node scripts/build-fpk.mjs                 # 默认 platform=all → dist/cam-viewer_1.10.0.fpk，并生成 dist/fnpack-src/
 node scripts/build-fpk.mjs --platform both # 同时产出 x86 / arm 两个包
-node scripts/build-fpk.mjs --version 1.9.0
+node scripts/build-fpk.mjs --version 1.10.0
 # 兼容入口（内部同样调用 Node 脚本）：./fnos/build.sh
 ```
 
@@ -271,9 +271,10 @@ b88880054a3f/2026102516/20M13S_1792916413.mp4
 - **截图**：当前帧存 PNG，文件名带日期和时间。
 - **导出**：把指定区间的片段拼接转码成一个 mp4，流式下载，不用等整个文件生成完。
 - **续播记忆**：关掉页面再打开，回到上次的目录、日期和位置。
-- **录像定时压缩（默认关闭）**：在「录像维护」里手动开启，可设置每日执行时间、仅处理早于多少天、大于多少 MB 的片段，并调整目标分辨率与压缩质量。执行前先预览清单并确认；低峰时段用 CPU 重新编码为 H.264，先写临时文件校验完整后原子替换原文件，保留原文件名与时间戳；压缩后没变小就保持原样，并记录已处理片段避免重复压缩。
-- **录像定时清理与回收站（默认关闭）**：按保留天数筛选旧录像，先预览清单再确认。录像不会立刻删除，而是先移入当前录像目录下的 `.cam-viewer-recycle/<批次>/` 回收目录，可在维护面板按批次恢复；超过回收保留期限后自动彻底删除。
-- **目录迁移与回滚**：把当前录像按「摄像头 / 日期 / 原文件名」归档到新目录。逐文件复制并校验 SHA-256 后才删除源文件；全部完成后自动切换录像库，失败或取消会自动回滚；已完成的迁移也可在「迁移记录」里手动回滚。目标目录不能与当前录像目录相同或互相嵌套。
+- **多摄像头多画面回放**：顶栏「多画面」可同时查看 1–8 路摄像头，单摄像头用户仍保持原有的单画面操作，无需额外设置。每个画面可单独选择摄像头、清晰度（流畅 360p / 标准 480p / 高清 720p）和窗口大小（标准 / 放大窗口），最多显示 8 个画面。支持两种模式：**同步回放**跟随主时间轴与倍速，某路在该时段没有录像时显示占位和下一段开始时间，播到有录像的时段自动加入；**各自播放**时每路有独立的播放键、时间滑条和时钟，互不影响。多路高清转码会明显增加 NAS 负载，建议只把需要细看的画面设为高清。
+- **录像定时压缩（默认关闭）**：在「录像维护」里手动开启，可设置每日执行时间、仅处理早于多少天、大于多少 MB 的片段，并调整目标分辨率与压缩质量。执行前先预览清单并确认；低峰时段用 CPU 重新编码为 H.264，先写临时文件校验完整后原子替换原文件，保留原文件名与时间戳；压缩后没变小就保持原样，并记录已处理片段避免重复压缩。开启开关或修改执行时间后不会在当天补跑，面板会显示服务器本地时间与时区；任务执行期间界面会持续显示运行状态与进度。
+- **录像定时清理与回收站（默认关闭）**：支持「保留录像天数」和「录像库容量上限（GB）」两条触发规则：先选中超过保留天数的片段，如果录像库总大小仍超过上限，再按最旧优先补足清理量（上限为 0 表示不限容量）。清理方式可选**移入回收目录**（当前录像目录下的 `.cam-viewer-recycle/<批次>/`，可在维护面板按批次恢复，超过回收保留期后彻底删除）或**彻底删除**（立即释放空间、不可恢复，需二次确认）。执行前先预览清单再确认；手动清理时如果录像体积较大且尚未压缩，会提示先考虑定时压缩；定时触发的清理不会弹出压缩提示。
+- **目录迁移、关联目录与回滚**：把当前录像按「摄像头 / 日期 / 原文件名」归档到新目录。逐文件复制并校验 SHA-256 后删除源文件；迁移期间会跳过最近 2 分钟内仍在写入的文件，避免耽误摄像头实时写入。迁移完成后**原目录继续作为活动目录**，摄像头后续仍写入旧目录的新录像不会丢；新目录作为「关联目录」自动加入扫描，同一摄像头的旧归档与新录像会合并到同一条时间轴。也可以在维护面板手动「关联另一个目录」并指定归入哪个摄像头（按顶层同名摄像头文件夹自动识别或手动指定）。迁移与关联只能选择当前运行环境下**已授权且实际可写**的文件夹，只读文件夹会标出且不能确认；目标目录不能与当前录像目录或已关联目录相同或互相嵌套。已完成的迁移可在「迁移记录」里手动回滚，失败或取消会自动回滚。
 
 ## 实测数据
 
@@ -346,14 +347,16 @@ macOS    ~/Library/Caches/XiaomiCamViewer
 | `GET /api/days` | 有录像的日期列表 |
 | `GET /api/day?date=YYYY-MM-DD` | 当天全部片段 |
 | `GET /api/status?id=` | 单个片段是否已缓存、真实时长 |
-| `GET /api/stream?id=&ss=` | 流式转码，边转边播 |
+| `GET /api/stream?id=&ss=` | 流式转码，边转边播；多画面可加 `&h=360\|480\|720\|1080` 指定该路输出清晰度（范围 180–1080） |
 | `GET /api/media?id=` | 已缓存文件，支持 Range |
 | `GET /api/thumb?id=&t=` | 抽帧缩略图 |
 | `GET /api/export?date=&from=&to=` | 拼接导出 |
 | `GET /api/reindex` | 重新扫描 |
+| `POST /api/roots/link` | 关联一个已授权且可写的录像目录：`{"path":"...","camera":"可选，归入的摄像头名"}`；不填摄像头时按顶层同名文件夹合并 |
+| `POST /api/roots/unlink` | 解除关联目录（只移除应用内关联，不删除磁盘文件）：`{"path":"..."}` |
 | `POST /api/upload?batch=&name=` | 上传一个视频，请求体是原始文件字节 |
 | `POST /api/upload/finish?batch=` | 上传结束，探测时长并写时间表 |
-| `GET /api/maintenance` | 录像维护状态：配置、运行进度、回收站、迁移记录与最近操作 |
+| `GET /api/maintenance` | 录像维护状态：配置、运行进度、回收站、迁移记录、关联目录与最近操作；含 `server_now` 服务器本地时间与时区 |
 | `POST /api/maintenance/config` | 保存压缩 / 清理 / 迁移配置，可只传部分字段 |
 | `POST /api/maintenance/preview` | 生成待执行清单（`{"task":"compress\|cleanup\|migrate"}`） |
 | `POST /api/maintenance/run` | 按清单执行（`{"task","plan_id","confirm":true}`） |
@@ -383,7 +386,7 @@ python server.py --host 127.0.0.1
 - **不能替代专业 NVR**。没有移动侦测标记、没有事件检索、没有人脸或物体识别，这些信息米家只存在自己的云和 App 里，文件里没有。
 - **不支持音频以外的多轨**。米家录像只有一路视频一路音频，如果有设备导出多路流，只会取第一路。
 - **导出很慢**。要重新编码，速度取决于源文件读盘速度。慢速网络盘上 1 小时录像可能要十几分钟。
-- **一次只看一个目录**。同时有多个录像根目录时，需要在网页里切换，不能并列展示。
+- **一次只看一个活动目录，但可以关联多个目录合并查看**：同时有多个录像根目录时，不再需要来回切换——把其他目录关联进来即可同时扫描，并把同一摄像头的录像合并到一条时间轴。这是应用内的合并扫描，不是 fnOS 系统级目录绑定；关联目录必须是当前运行环境下已授权且可写的文件夹。
 - **HEVC 源仍然要全量转码**。如果浏览器和系统支持 HEVC 硬解（部分 Windows 11 + Edge 环境），理论上可以跳过转码，但 `canPlayType` 的可靠性太差，没做这条路。
 - **上传的文件不参与缓存淘汰**。转码缓存按 20 GB 上限 LRU 淘汰，但 `uploads/` 下的原始文件一直留着，长期用要自己清。
 - **容器版只能看到挂载进容器的目录**。页面里的文件夹选择器浏览的是容器内文件系统，想切到另一个录像目录，要么在 compose 里多挂一个，要么重新起容器。原生运行时没有这个限制。

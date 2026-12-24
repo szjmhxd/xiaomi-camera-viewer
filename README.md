@@ -117,10 +117,10 @@ docker compose up -d
 镜像由 GitHub Actions 构建（amd64 + arm64），推 tag 或改主分支都会触发。**首次构建完成后，需要到 GitHub 仓库的 Packages 页面把镜像可见性改成 public**，否则 NAS 拉取会返回 401。不想用现成镜像就本地构建：
 
 ```bash
-docker build -t xiaomi-camera-viewer:1.8.1 .
+docker build -t xiaomi-camera-viewer:1.9.0 .
 ```
 
-然后把 compose 里的 `image:` 换成 `xiaomi-camera-viewer:1.8.1`，或改成 `build: .`。
+然后把 compose 里的 `image:` 换成 `xiaomi-camera-viewer:1.9.0`，或改成 `build: .`。
 
 ### 国内拉取镜像（ghcr.io 被重置）
 
@@ -140,12 +140,12 @@ curl -sI https://ghcr.m.daocloud.io/v2/ | head -1
 
 ```bash
 # 1) 拉
-docker pull ghcr.1ms.run/szjmhxd/xiaomi-camera-viewer:1.8.1
-#    或 docker pull ghcr.nju.edu.cn/szjmhxd/xiaomi-camera-viewer:1.8.1
+docker pull ghcr.1ms.run/szjmhxd/xiaomi-camera-viewer:1.9.0
+#    或 docker pull ghcr.nju.edu.cn/szjmhxd/xiaomi-camera-viewer:1.9.0
 
 # 2) 打回原名（关键，否则 compose 认不到）
-docker tag ghcr.1ms.run/szjmhxd/xiaomi-camera-viewer:1.8.1 \
-           ghcr.io/szjmhxd/xiaomi-camera-viewer:1.8.1
+docker tag ghcr.1ms.run/szjmhxd/xiaomi-camera-viewer:1.9.0 \
+           ghcr.io/szjmhxd/xiaomi-camera-viewer:1.9.0
 
 # 3) 直接起，本地已有镜像就不会再去拉
 docker compose up -d
@@ -194,9 +194,9 @@ docker compose up -d
 ### 打包（零依赖 Node，不需要 fnpack）
 
 ```bash
-node scripts/build-fpk.mjs                 # 默认 platform=all → dist/cam-viewer_1.8.1.fpk，并生成 dist/fnpack-src/
+node scripts/build-fpk.mjs                 # 默认 platform=all → dist/cam-viewer_1.9.0.fpk，并生成 dist/fnpack-src/
 node scripts/build-fpk.mjs --platform both # 同时产出 x86 / arm 两个包
-node scripts/build-fpk.mjs --version 1.8.1
+node scripts/build-fpk.mjs --version 1.9.0
 # 兼容入口（内部同样调用 Node 脚本）：./fnos/build.sh
 ```
 
@@ -271,6 +271,9 @@ b88880054a3f/2026102516/20M13S_1792916413.mp4
 - **截图**：当前帧存 PNG，文件名带日期和时间。
 - **导出**：把指定区间的片段拼接转码成一个 mp4，流式下载，不用等整个文件生成完。
 - **续播记忆**：关掉页面再打开，回到上次的目录、日期和位置。
+- **录像定时压缩（默认关闭）**：在「录像维护」里手动开启，可设置每日执行时间、仅处理早于多少天、大于多少 MB 的片段，并调整目标分辨率与压缩质量。执行前先预览清单并确认；低峰时段用 CPU 重新编码为 H.264，先写临时文件校验完整后原子替换原文件，保留原文件名与时间戳；压缩后没变小就保持原样，并记录已处理片段避免重复压缩。
+- **录像定时清理与回收站（默认关闭）**：按保留天数筛选旧录像，先预览清单再确认。录像不会立刻删除，而是先移入当前录像目录下的 `.cam-viewer-recycle/<批次>/` 回收目录，可在维护面板按批次恢复；超过回收保留期限后自动彻底删除。
+- **目录迁移与回滚**：把当前录像按「摄像头 / 日期 / 原文件名」归档到新目录。逐文件复制并校验 SHA-256 后才删除源文件；全部完成后自动切换录像库，失败或取消会自动回滚；已完成的迁移也可在「迁移记录」里手动回滚。目标目录不能与当前录像目录相同或互相嵌套。
 
 ## 实测数据
 
@@ -350,6 +353,13 @@ macOS    ~/Library/Caches/XiaomiCamViewer
 | `GET /api/reindex` | 重新扫描 |
 | `POST /api/upload?batch=&name=` | 上传一个视频，请求体是原始文件字节 |
 | `POST /api/upload/finish?batch=` | 上传结束，探测时长并写时间表 |
+| `GET /api/maintenance` | 录像维护状态：配置、运行进度、回收站、迁移记录与最近操作 |
+| `POST /api/maintenance/config` | 保存压缩 / 清理 / 迁移配置，可只传部分字段 |
+| `POST /api/maintenance/preview` | 生成待执行清单（`{"task":"compress\|cleanup\|migrate"}`） |
+| `POST /api/maintenance/run` | 按清单执行（`{"task","plan_id","confirm":true}`） |
+| `POST /api/maintenance/cancel` | 取消当前维护任务（进行中的压缩 / 迁移会清理临时文件或自动回滚） |
+| `POST /api/maintenance/restore` | 按批次从回收目录恢复（`{"batch":"..."}`） |
+| `POST /api/maintenance/rollback` | 回滚已完成的目录迁移（`{"id":"迁移编号"}`） |
 
 `id` 是片段相对根目录的路径，需要 URL 编码。
 

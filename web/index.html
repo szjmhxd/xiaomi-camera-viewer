@@ -201,6 +201,7 @@
             <option value="8">8×</option>
           </select>
         </label>
+        <button class="pill" id="btnMulti" title="多摄像头分屏回放" aria-label="打开多画面回放">多画面</button>
         <button class="pill on" id="btnMute" title="已静音，点击开启声音 (M)">已静音</button>
         <button class="pill" id="btnShot" title="截图存 PNG">截图</button>
         <button class="pill" id="btnFull" title="全屏 (F)">全屏</button>
@@ -256,6 +257,7 @@
       <div class="mt-head-txt">
         <h3 id="mtTitle">录像维护</h3>
         <p class="mt-lead">所有操作默认关闭。涉及原始录像的操作会先列出清单，确认后才执行。</p>
+        <p class="mt-clock" id="mtServerTime">执行时间跟随 NAS 本地时间</p>
       </div>
       <button class="icon-btn" id="mtClose" type="button" title="关闭" aria-label="关闭录像维护">✕</button>
     </header>
@@ -283,6 +285,7 @@
         <span id="mtRunText"></span>
         <button class="pill" id="mtCancel" type="button">取消任务</button>
       </div>
+      <p class="mt-running-hint">任务正在后台执行，请保持页面打开；可点「取消任务」中止。关闭本面板不会停止任务。</p>
     </div>
 
     <div class="mt-body" id="mtBody">
@@ -323,7 +326,7 @@
         <div class="mt-row">
           <div class="mt-row-main">
             <div class="mt-row-title">每日定时清理</div>
-            <p class="mt-row-desc">删除早于保留天数的录像。删除前先移入当前录像目录下的回收目录，可按批次恢复；超过回收保留期后才会彻底删除。</p>
+            <p class="mt-row-desc">按“早于保留天数”或“录像库总大小超过上限”两条规则清理，最旧优先。可选择移入回收目录（可恢复）或直接彻底删除（不可恢复，立即释放空间）。</p>
           </div>
           <div class="mt-row-ctl">
             <span class="mt-state" id="mtCleanupState">已关闭</span>
@@ -332,9 +335,17 @@
         </div>
         <div class="mt-fields">
           <label class="mt-field"><span>执行时间</span><input type="time" id="mtCleanupTime"></label>
+          <label class="mt-field"><span>清理方式</span>
+            <select id="mtCleanupMode">
+              <option value="recycle">移入回收目录（可恢复）</option>
+              <option value="delete">彻底删除（立即释放空间）</option>
+            </select>
+          </label>
           <label class="mt-field"><span>保留录像（天）</span><input type="number" id="mtCleanupKeep" min="1" max="3650" step="1" inputmode="numeric"></label>
+          <label class="mt-field"><span>录像库上限（GB，0 不限）</span><input type="number" id="mtCleanupMaxGb" min="0" max="1000000" step="1" inputmode="numeric"></label>
           <label class="mt-field"><span>回收目录保留（天）</span><input type="number" id="mtCleanupTrashDays" min="1" max="365" step="1" inputmode="numeric"></label>
         </div>
+        <p class="mt-tip" id="mtCleanupTip">移入回收目录不会立即释放空间，超过回收保留期后才会彻底删除。</p>
         <div class="mt-actions">
           <button class="pill" id="mtCleanupPreview" type="button">预览待清理清单</button>
           <button class="pill danger-pill" id="mtCleanupRun" type="button" disabled>移入回收目录</button>
@@ -348,7 +359,7 @@
         <div class="mt-row">
           <div class="mt-row-main">
             <div class="mt-row-title">整理到新目录</div>
-            <p class="mt-row-desc">把当前录像按“摄像头 / 日期 / 原文件名”归档到新目录。逐个复制并校验 SHA-256 后才删除源文件；全部完成后自动切换录像库，失败或取消会自动回滚。</p>
+            <p class="mt-row-desc">把当前录像按“摄像头 / 日期 / 原文件名”归档到新目录。逐个复制并校验 SHA-256 后才删除源文件；失败或取消会自动回滚。完成后原目录仍是活动目录，新目录会作为归档目录关联进来，摄像头继续往原目录写的新录像也会合并显示。</p>
           </div>
           <div class="mt-row-ctl">
             <span class="mt-state" id="mtMigrateState">已关闭</span>
@@ -362,12 +373,18 @@
           <div class="mt-dest-info"><span>目标目录</span><code id="mtMigrateDest">未选择</code></div>
           <button class="pill" id="mtMigratePick" type="button">选择目录</button>
         </div>
-        <p class="mt-tip">目录结构：<code id="mtMigrateLayout">&lt;目标&gt;/&lt;摄像头&gt;/&lt;日期&gt;/&lt;原文件名&gt;</code>。目标目录不能与当前录像目录相同或互相嵌套。</p>
+        <p class="mt-tip">目录结构：<code id="mtMigrateLayout">&lt;目标&gt;/&lt;摄像头&gt;/&lt;日期&gt;/&lt;原文件名&gt;</code>。只能选择飞牛授权且具有读写权限的目录；不能与当前录像目录或已关联目录相同或互相嵌套。最近 2 分钟内仍在写入的文件会自动跳过。</p>
         <div class="mt-actions">
           <button class="pill" id="mtMigratePreview" type="button">预览迁移清单</button>
           <button class="pill on" id="mtMigrateRun" type="button" disabled>开始迁移</button>
         </div>
         <div class="mt-plan" id="mtMigratePlan"></div>
+        <div class="mt-sec-head"><span>关联录像目录</span><span class="mt-sec-note">同名顶层文件夹或手动指定摄像头后会合并到同一时间轴</span></div>
+        <div class="mt-tip">不是系统级目录绑定：应用会同时扫描这里列出的文件夹，并把同一摄像头的录像合并显示。</div>
+        <div class="mt-list" id="mtRootsList"></div>
+        <div class="mt-actions">
+          <button class="pill" id="mtRootAdd" type="button">关联另一个目录</button>
+        </div>
         <div class="mt-sec-head"><span>迁移记录</span><span class="mt-sec-note">已完成的迁移可回滚</span></div>
         <div class="mt-list" id="mtMigrateList"></div>
       </section>
@@ -377,6 +394,41 @@
         <div class="mt-list" id="mtHistory"></div>
       </section>
     </div>
+  </div>
+</div>
+
+<!-- 多画面回放 -->
+<div class="modal-mask" id="multiModal" hidden>
+  <div class="modal multi-modal" role="dialog" aria-modal="true" aria-labelledby="multiTitle">
+    <header class="multi-head">
+      <div class="multi-head-txt">
+        <h3 id="multiTitle">多画面回放</h3>
+        <p class="multi-sub" id="multiSub">同步时间轴 · 每路可单独选择清晰度和窗口大小</p>
+      </div>
+      <button class="icon-btn" id="multiClose" type="button" title="关闭" aria-label="关闭多画面回放">✕</button>
+    </header>
+    <div class="multi-toolbar">
+      <div class="multi-transport">
+        <button class="play-btn mini" id="multiPlay" type="button" title="播放/暂停全部画面" aria-label="播放或暂停全部画面">▶</button>
+        <span class="multi-clock" id="multiClock">--:--:--</span>
+      </div>
+      <input class="multi-seek" id="multiSeek" type="range" min="0" max="86399" step="1" value="0" aria-label="主时间轴">
+      <label class="multi-field"><span>播放模式</span>
+        <select id="multiMode">
+          <option value="sync">同步回放</option>
+          <option value="indep">各自独立播放</option>
+        </select>
+      </label>
+      <label class="multi-field"><span>倍速</span>
+        <select id="multiRate">
+          <option value="0.5">0.5×</option><option value="1" selected>1×</option>
+          <option value="2">2×</option><option value="4">4×</option>
+        </select>
+      </label>
+      <button class="pill on" id="multiAdd" type="button">＋ 添加画面</button>
+    </div>
+    <div class="multi-grid" id="multiGrid"></div>
+    <p class="multi-tip" id="multiTip">同步模式下所有画面跟随主时间轴；某个摄像头缺录像时显示占位，之后有录像会自动加入。每路可单独选择清晰度（流畅/标准/高清）和窗口大小（标准/放大）；多路同时高清转码会增加 NAS 负载，建议只把需要细看的画面设为高清。</p>
   </div>
 </div>
 

@@ -31,6 +31,7 @@
     rateSel: $("#rateSel"),
     mute: $("#btnMute"), shot: $("#btnShot"),
     full: $("#btnFull"), exportBtn: $("#btnExport"), standalone: $("#btnStandalone"),
+    mtBtn: $("#btnMaintenance"), mtBtnSide: $("#btnMaintenanceSide"),
     refresh: $("#btnRefresh"), folder2: $("#btnFolder2"), folder: $("#btnFolder"),
     side: $("#side"), sideOpen: $("#btnSideOpen"), sideClose: $("#btnSideClose"),
     // 文件夹选择器
@@ -38,8 +39,30 @@
     fsList: $("#fsList"), fsUp: $("#fsUp"), fsRecent: $("#fsRecent"),
     fsNote: $("#fsNote"),
     fsHint: $("#fsHint"), fsOk: $("#fsOk"), fsCancel: $("#fsCancel"), fsClose: $("#fsClose"),
+    fsTitle: $("#fsTitle"),
     fsUploadBtn: $("#fsUploadBtn"), fsUploadInput: $("#fsUploadInput"),
     fsUploadState: $("#fsUploadState"), fsNet: $("#fsNet"),
+    // 录像维护
+    mtModal: $("#mtModal"), mtClose: $("#mtClose"), mtTabs: Array.from(document.querySelectorAll(".mt-tab")),
+    mtPanelCompress: $("#mtPanelCompress"), mtPanelCleanup: $("#mtPanelCleanup"), mtPanelMigrate: $("#mtPanelMigrate"),
+    mtMsg: $("#mtMsg"), mtRunning: $("#mtRunning"), mtRunTitle: $("#mtRunTitle"), mtRunPct: $("#mtRunPct"),
+    mtRunBar: $("#mtRunBar"), mtRunProgress: $("#mtRunProgress"), mtRunText: $("#mtRunText"), mtCancel: $("#mtCancel"),
+    mtCompressEnabled: $("#mtCompressEnabled"), mtCompressTime: $("#mtCompressTime"),
+    mtCompressAge: $("#mtCompressAge"), mtCompressMinMb: $("#mtCompressMinMb"),
+    mtCompressHeight: $("#mtCompressHeight"), mtCompressCrf: $("#mtCompressCrf"),
+    mtCompressState: $("#mtCompressState"), mtCompressMeta: $("#mtCompressMeta"),
+    mtCompressPreview: $("#mtCompressPreview"), mtCompressRun: $("#mtCompressRun"), mtCompressPlan: $("#mtCompressPlan"),
+    mtCleanupEnabled: $("#mtCleanupEnabled"), mtCleanupTime: $("#mtCleanupTime"),
+    mtCleanupKeep: $("#mtCleanupKeep"), mtCleanupTrashDays: $("#mtCleanupTrashDays"),
+    mtCleanupState: $("#mtCleanupState"), mtCleanupPreview: $("#mtCleanupPreview"), mtCleanupRun: $("#mtCleanupRun"),
+    mtCleanupPlan: $("#mtCleanupPlan"), mtTrashMeta: $("#mtTrashMeta"), mtTrashList: $("#mtTrashList"),
+    mtMigrateEnabled: $("#mtMigrateEnabled"), mtMigrateTime: $("#mtMigrateTime"),
+    mtMigrateState: $("#mtMigrateState"), mtMigrateDest: $("#mtMigrateDest"), mtMigrateLayout: $("#mtMigrateLayout"),
+    mtMigratePick: $("#mtMigratePick"), mtMigratePreview: $("#mtMigratePreview"), mtMigrateRun: $("#mtMigrateRun"),
+    mtMigratePlan: $("#mtMigratePlan"), mtMigrateList: $("#mtMigrateList"),
+    mtHistory: $("#mtHistory"), mtCompressedMeta: $("#mtCompressedMeta"),
+    mtConfirm: $("#mtConfirm"), mtConfirmTitle: $("#mtConfirmTitle"), mtConfirmBody: $("#mtConfirmBody"),
+    mtConfirmOk: $("#mtConfirmOk"), mtConfirmCancel: $("#mtConfirmCancel"),
     // 转码方式
     encBtn: $("#btnEncoder"), encBtnText: $("#encoderBtnText"),
     encPop: $("#encoderPop"), encStatus: $("#encoderStatus"),
@@ -65,7 +88,10 @@
     filter: { text: "", quick: "all" },
     folder: null,     // 当前录像目录名，用于 localStorage 分桶
     pending: null,    // 已定位但还没起播：{ i, off }，点播放时才真正加载
-    fs: { path: "", dirs: [], selected: -1 },
+    fs: { path: "", dirs: [], selected: -1, mode: "root", onPick: null },
+    mt: { state: null, plans: {}, timer: null, open: false, busy: false, pollBusy: false,
+          previewing: null, tab: "compress", lastFinished: null, confirmResolve: null,
+          prevFocus: null, msgTimer: null },
     busy: false,
     // 时间轴：view 是当前可见时间窗（秒），支持 1 分钟 ~ 24 小时缩放
     view: { s: 0, e: DAY },
@@ -1145,17 +1171,30 @@
   }
 
   /* --------------------------- 文件夹选择器 -------------------------- */
-  function openFolderPicker(hint) {
-    S.fs.path = (S.cfg && S.cfg.root) || "";
+  function openFolderPicker(hint, opts = {}) {
+    const mode = opts.mode === "dest" ? "dest" : "root";
+    S.fs.mode = mode;
+    S.fs.onPick = typeof opts.onPick === "function" ? opts.onPick : null;
+    S.fs.path = opts.initial != null ? opts.initial : ((S.cfg && S.cfg.root) || "");
     S.fs.selected = -1;
     el.fsModal.hidden = false;
+    if (el.fsTitle) el.fsTitle.textContent = mode === "dest" ? "选择迁移目标目录" : "选择录像文件夹";
+    el.fsOk.textContent = mode === "dest" ? "用这个目录" : "用这个文件夹";
+    const extra = el.fsModal.querySelector(".fs-extra");
+    if (extra) extra.hidden = mode === "dest";
     if (hint) el.fsHint.textContent = hint;
-    else el.fsHint.textContent = "选中包含录像的目录，点右下角确认";
+    else el.fsHint.textContent = mode === "dest"
+      ? "选中用于归档的新目录，点右下角确认"
+      : "选中包含录像的目录，点右下角确认";
     if (el.fsNote) {
       const restricted = !!(S.cfg && S.cfg.restricted);
-      el.fsNote.innerHTML = restricted
-        ? "仅列出<strong>飞牛「授权目录」</strong>中允许访问的文件夹，不能选择其他目录。"
-        : "下面列的是<strong>运行服务的那台电脑</strong>上的磁盘；手机连同一网络时，选的也是这些盘。";
+      if (mode === "dest") {
+        el.fsNote.innerHTML = "目标目录会按<strong>摄像头 / 日期 / 原文件名</strong>保存录像；不能与当前录像目录相同或互相嵌套。";
+      } else {
+        el.fsNote.innerHTML = restricted
+          ? "仅列出<strong>飞牛「授权目录」</strong>中允许访问的文件夹，不能选择其他目录。"
+          : "下面列的是<strong>运行服务的那台电脑</strong>上的磁盘；手机连同一网络时，选的也是这些盘。";
+      }
     }
 
     el.fsRecent.innerHTML = "";
@@ -1335,9 +1374,17 @@
   async function fsConfirm() {
     const path = S.fs.path;
     if (!path) return toast("先选一个文件夹");
-    el.fsOk.textContent = "打开中…";
+    const mode = S.fs.mode;
+    const onPick = S.fs.onPick;
+    const okText = mode === "dest" ? "用这个目录" : "用这个文件夹";
+    el.fsOk.textContent = "确认中…";
     el.fsOk.disabled = true;
     try {
+      if (mode === "dest") {
+        closeFolderPicker();
+        if (onPick) await onPick(path);
+        return;
+      }
       await api(`/api/fs/open?path=${encodeURIComponent(path)}`);
       closeFolderPicker();
       resetPlayer();
@@ -1345,8 +1392,9 @@
     } catch (e) {
       toast(`打开失败：${e.message}`, 4000);
     } finally {
-      el.fsOk.textContent = "用这个文件夹";
+      el.fsOk.textContent = okText;
       el.fsOk.disabled = false;
+      if (mode === "dest") S.fs.mode = "root";
     }
   }
 
@@ -1670,8 +1718,16 @@
     });
 
     document.addEventListener("keydown", (e) => {
+      if (el.mtConfirm && el.mtConfirm.hidden === false) {
+        if (e.key === "Escape") closeMtConfirm(false);
+        return;
+      }
       if (el.fsModal.hidden === false) {
         if (e.key === "Escape") closeFolderPicker();
+        return;
+      }
+      if (el.mtModal && el.mtModal.hidden === false) {
+        if (e.key === "Escape") closeMaintenance();
         return;
       }
       if (e.target && e.target.closest && e.target.closest("input, textarea, select")) return;
@@ -1750,12 +1806,727 @@
     };
   }
 
+/* ----------------------------- 录像维护 --------------------------- */
+  const MT_LABEL = { compress: "压缩", cleanup: "清理", migrate: "迁移", restore: "恢复", rollback_migration: "回滚迁移" };
+  const MT_STATUS = { done: "完成", failed: "失败", cancelled: "已取消" };
+  const MT_PLAN_EL = { compress: null, cleanup: null, migrate: null };
+  const MT_RUN_EL = { compress: null, cleanup: null, migrate: null };
+  const MT_PREVIEW_EL = { compress: null, cleanup: null, migrate: null };
+
+  function initMtEls() {
+    MT_PLAN_EL.compress = el.mtCompressPlan;
+    MT_PLAN_EL.cleanup = el.mtCleanupPlan;
+    MT_PLAN_EL.migrate = el.mtMigratePlan;
+    MT_RUN_EL.compress = el.mtCompressRun;
+    MT_RUN_EL.cleanup = el.mtCleanupRun;
+    MT_RUN_EL.migrate = el.mtMigrateRun;
+    MT_PREVIEW_EL.compress = el.mtCompressPreview;
+    MT_PREVIEW_EL.cleanup = el.mtCleanupPreview;
+    MT_PREVIEW_EL.migrate = el.mtMigratePreview;
+  }
+
+  function mtMsg(text, kind = "") {
+    clearTimeout(S.mt.msgTimer);
+    if (!text) {
+      el.mtMsg.hidden = true;
+      el.mtMsg.textContent = "";
+      return;
+    }
+    el.mtMsg.hidden = false;
+    el.mtMsg.textContent = text;
+    el.mtMsg.className = "mt-msg" + (kind ? ` ${kind}` : "");
+    if (kind === "ok") {
+      const keep = text;
+      S.mt.msgTimer = setTimeout(() => {
+        if (el.mtMsg.textContent === keep) el.mtMsg.hidden = true;
+      }, 3600);
+    }
+  }
+
+  function confirmMt({ title, message, okLabel = "确认", danger = false }) {
+    return new Promise((resolve) => {
+      S.mt.confirmResolve = resolve;
+      el.mtConfirmTitle.textContent = title;
+      el.mtConfirmBody.textContent = message;
+      el.mtConfirmOk.textContent = okLabel;
+      el.mtConfirmOk.classList.toggle("danger-pill", !!danger);
+      el.mtConfirm.hidden = false;
+      setTimeout(() => el.mtConfirmCancel.focus(), 30);
+    });
+  }
+
+  function closeMtConfirm(result) {
+    if (el.mtConfirm.hidden) return;
+    el.mtConfirm.hidden = true;
+    const r = S.mt.confirmResolve;
+    S.mt.confirmResolve = null;
+    if (r) r(result);
+  }
+
+  function setMtTab(tab, focus = false) {
+    if (!["compress", "cleanup", "migrate"].includes(tab)) tab = "compress";
+    S.mt.tab = tab;
+    el.mtTabs.forEach((btn) => {
+      const on = btn.dataset.tab === tab;
+      btn.classList.toggle("on", on);
+      btn.setAttribute("aria-selected", on ? "true" : "false");
+      btn.tabIndex = on ? 0 : -1;
+      if (on && focus) btn.focus();
+    });
+    const panels = { compress: el.mtPanelCompress, cleanup: el.mtPanelCleanup, migrate: el.mtPanelMigrate };
+    Object.entries(panels).forEach(([k, p]) => { p.hidden = k !== tab; });
+    const body = $("#mtBody");
+    if (body) body.scrollTop = 0;
+  }
+
+  function renderMtState() {
+    const st = S.mt.state;
+    const cfg = st && st.config;
+    if (!cfg) return;
+    const setState = (node, on) => {
+      node.textContent = on ? "已开启" : "已关闭";
+      node.classList.toggle("on", !!on);
+    };
+    setState(el.mtCompressState, cfg.compress.enabled);
+    setState(el.mtCleanupState, cfg.cleanup.enabled);
+    setState(el.mtMigrateState, cfg.migrate.enabled);
+    el.mtMigrateDest.textContent = cfg.migrate.dest || "未选择";
+    el.mtMigrateDest.title = cfg.migrate.dest || "";
+    const comp = st.compressed || { count: 0, saved: 0 };
+    const compText = `已压缩记录：${comp.count} 个` + (comp.saved ? ` · 累计省下 ${humanSize(comp.saved)}` : "");
+    el.mtCompressMeta.textContent = compText;
+    el.mtCompressedMeta.textContent = compText;
+  }
+
+  function fillMtForm(st) {
+    const cfg = st && st.config;
+    if (!cfg) return;
+    const c = cfg.compress, cl = cfg.cleanup, m = cfg.migrate;
+    el.mtCompressEnabled.checked = !!c.enabled;
+    el.mtCompressTime.value = c.time || "02:00";
+    el.mtCompressAge.value = String(c.min_age_days);
+    el.mtCompressMinMb.value = String(c.min_mb);
+    el.mtCompressHeight.value = String(c.height);
+    if (![...el.mtCompressHeight.options].some((o) => o.value === String(c.height))) {
+      el.mtCompressHeight.add(new Option(`${c.height}p`, String(c.height)));
+      el.mtCompressHeight.value = String(c.height);
+    }
+    el.mtCompressCrf.value = String(c.crf);
+    if (![...el.mtCompressCrf.options].some((o) => o.value === String(c.crf))) {
+      el.mtCompressCrf.add(new Option(`CRF ${c.crf}`, String(c.crf)));
+      el.mtCompressCrf.value = String(c.crf);
+    }
+    el.mtCleanupEnabled.checked = !!cl.enabled;
+    el.mtCleanupTime.value = cl.time || "03:00";
+    el.mtCleanupKeep.value = String(cl.keep_days);
+    el.mtCleanupTrashDays.value = String(cl.trash_days);
+    el.mtMigrateEnabled.checked = !!m.enabled;
+    el.mtMigrateTime.value = m.time || "04:00";
+    renderMtState();
+  }
+
+  function readMtInt(node, label) {
+    const v = Number(node.value);
+    if (!Number.isFinite(v)) throw new Error(`${label}需为数字`);
+    return Math.round(v);
+  }
+
+  function readMtPatch(task) {
+    if (task === "compress") {
+      if (!el.mtCompressTime.value) throw new Error("请填写压缩执行时间");
+      return { compress: {
+        enabled: el.mtCompressEnabled.checked,
+        time: el.mtCompressTime.value,
+        min_age_days: readMtInt(el.mtCompressAge, "保留天数阈值"),
+        min_mb: readMtInt(el.mtCompressMinMb, "最小文件体积"),
+        height: Number(el.mtCompressHeight.value),
+        crf: readMtInt(el.mtCompressCrf, "CRF"),
+      } };
+    }
+    if (task === "cleanup") {
+      if (!el.mtCleanupTime.value) throw new Error("请填写清理执行时间");
+      return { cleanup: {
+        enabled: el.mtCleanupEnabled.checked,
+        time: el.mtCleanupTime.value,
+        keep_days: readMtInt(el.mtCleanupKeep, "保留天数"),
+        trash_days: readMtInt(el.mtCleanupTrashDays, "回收目录保留天数"),
+      } };
+    }
+    if (!el.mtMigrateTime.value) throw new Error("请填写迁移执行时间");
+    return { migrate: {
+      enabled: el.mtMigrateEnabled.checked,
+      time: el.mtMigrateTime.value,
+    } };
+  }
+
+  async function saveMtTask(task) {
+    const patch = readMtPatch(task);
+    const st = await api("/api/maintenance/config", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(patch),
+    });
+    applyMtState(st);
+    return st;
+  }
+
+  function applyMtState(st) {
+    S.mt.state = st;
+    renderMtState();
+    renderTrash();
+    renderMigrations();
+    renderHistory();
+    renderMtRunning();
+    syncMtButtons();
+  }
+
+  function invalidateMtPlan(task, silent = false) {
+    delete S.mt.plans[task];
+    renderPlan(task, null);
+    if (!silent) mtMsg("设置已修改，请重新预览清单", "ok");
+    syncMtButtons();
+  }
+
+  async function onMtChange(task) {
+    if (task === "migrate" && el.mtMigrateEnabled.checked && !(S.mt.state?.config?.migrate?.dest)) {
+      el.mtMigrateEnabled.checked = false;
+      mtMsg("请先选择迁移目标目录，再开启每日定时迁移", "err");
+      return;
+    }
+    if (task === "cleanup" && el.mtCleanupEnabled.checked) {
+      const ok = await confirmMt({
+        title: "开启每日定时清理？",
+        message: `开启后每天 ${el.mtCleanupTime.value || "03:00"} 自动把早于 ${el.mtCleanupKeep.value || 30} 天的录像移入回收目录（保留 ${el.mtCleanupTrashDays.value || 7} 天）。\n移入回收目录后可在本面板按批次恢复；可随时关闭定时清理。`,
+        okLabel: "开启",
+        danger: true,
+      });
+      if (!ok) {
+        fillMtForm(S.mt.state);
+        return;
+      }
+    }
+    if (task === "migrate" && el.mtMigrateEnabled.checked) {
+      const dest = S.mt.state?.config?.migrate?.dest || "";
+      const ok = await confirmMt({
+        title: "开启每日定时迁移？",
+        message: `开启后每天 ${el.mtMigrateTime.value || "04:00"} 自动把当前录像迁移到：\n${dest}\n逐个复制并校验 SHA-256 后才删除源文件；全部完成后切换录像库，失败自动回滚。`,
+        okLabel: "开启",
+      });
+      if (!ok) {
+        fillMtForm(S.mt.state);
+        return;
+      }
+    }
+    try {
+      await saveMtTask(task);
+      fillMtForm(S.mt.state);
+      invalidateMtPlan(task);
+      mtMsg("设置已保存", "ok");
+    } catch (e) {
+      fillMtForm(S.mt.state);
+      mtMsg(`保存失败：${e.message}`, "err");
+    }
+  }
+
+  async function previewMt(task) {
+    if (S.mt.previewing) return;
+    mtMsg("");
+    S.mt.previewing = task;
+    syncMtButtons();
+    try {
+      await saveMtTask(task);
+      const plan = await api("/api/maintenance/preview", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ task }),
+      });
+      S.mt.plans[task] = plan;
+      renderPlan(task, plan);
+      if (!plan.summary.files) mtMsg("没有符合条件的片段", "ok");
+      else if (task === "migrate" && plan.summary.conflicts) mtMsg("目标目录存在同名文件，请先处理冲突", "err");
+      else mtMsg("清单已生成，确认后才会执行", "ok");
+    } catch (e) {
+      delete S.mt.plans[task];
+      renderPlan(task, null);
+      mtMsg(`预览失败：${e.message}`, "err");
+    } finally {
+      S.mt.previewing = null;
+      syncMtButtons();
+    }
+  }
+
+  function planSummaryLines(task, plan) {
+    const s = plan.summary || {};
+    if (task === "compress") {
+      return { title: `将压缩 ${s.files} 个片段`, meta: `共 ${humanSize(s.bytes || 0)} · 早于 ${s.min_age_days} 天 · ${s.height}p / CRF ${s.crf}` };
+    }
+    if (task === "cleanup") {
+      return { title: `将移入回收目录 ${s.files} 个片段`, meta: `共 ${humanSize(s.bytes || 0)} · 早于 ${s.keep_days} 天 · 回收保留 ${s.trash_days} 天` };
+    }
+    return { title: `将迁移 ${s.files} 个片段`, meta: `共 ${humanSize(s.bytes || 0)} · 目标 ${s.dest || ""}` };
+  }
+
+  function renderPlan(task, plan) {
+    const box = MT_PLAN_EL[task];
+    if (!box) return;
+    const runBtn = MT_RUN_EL[task];
+    if (!plan) {
+      box.innerHTML = "";
+      if (runBtn) runBtn.disabled = true;
+      return;
+    }
+    const s = plan.summary || {};
+    const head = planSummaryLines(task, plan);
+    let html = `<div class="mt-plan-head"><b>${esc(head.title)}</b><span>${esc(head.meta)}</span></div>`;
+    if (task === "migrate" && s.conflicts) {
+      html += `<div class="mt-plan-warn">目标目录已有 ${s.conflicts} 个同名文件。为避免覆盖，请先更换目标目录或处理冲突；存在冲突时无法开始迁移。</div>`;
+    }
+    if (!s.files) {
+      html += `<div class="mt-empty">${task === "compress" ? "没有待压缩的新片段（可能已压缩、未达体积阈值或还不够旧）" : task === "cleanup" ? "没有超过保留天数的录像" : "当前录像目录里没有可迁移的片段"}</div>`;
+    } else {
+      const list = (plan.items || []).slice(0, 80).map((it) => {
+        let dest = "";
+        if (task === "migrate") {
+          const cls = it.conflict ? " warn" : "";
+          dest = `<div class="mt-item-dest${cls}">→ ${esc(it.dest_rel)}${it.conflict ? "（目标已存在同名文件）" : ""}</div>`;
+        }
+        return `<div class="mt-item">
+          <div class="mt-item-name" title="${esc(it.rel)}">${esc(it.rel)}</div>
+          <div class="mt-item-meta">${esc(it.day)} · ${humanSize(it.size || 0)}</div>
+          ${dest}
+        </div>`;
+      }).join("");
+      html += `<div class="mt-plan-list">${list}`;
+      const hidden = (s.files || 0) - Math.min(80, (plan.items || []).length);
+      if (hidden > 0) {
+        html += `<div class="mt-empty">还有 ${hidden} 个片段未在预览中列出</div>`;
+      }
+      html += `</div>`;
+    }
+    box.innerHTML = html;
+    if (runBtn) runBtn.disabled = !s.files || (task === "migrate" && !!s.conflicts);
+    syncMtButtons();
+  }
+
+  async function runMt(task) {
+    const plan = S.mt.plans[task];
+    if (!plan) return;
+    const s = plan.summary || {};
+    if (!s.files) return;
+    if (task === "compress") {
+      const ok = await confirmMt({
+        title: "开始压缩？",
+        message: `将压缩 ${s.files} 个片段，共 ${humanSize(s.bytes || 0)}。\n压缩会先写临时文件，校验完整后替换原文件，保留原文件名与时间戳；压缩后没变小的文件保持原样。执行期间建议暂停回放。`,
+        okLabel: "开始压缩",
+      });
+      if (!ok) return;
+    } else if (task === "cleanup") {
+      const ok = await confirmMt({
+        title: "移入回收目录？",
+        message: `将把 ${s.files} 个早于 ${s.keep_days} 天的片段（共 ${humanSize(s.bytes || 0)}）移入回收目录 ${s.recycle || ".cam-viewer-recycle"}。\n在回收站保留 ${s.trash_days} 天内可按批次恢复，超过保留期后会自动彻底删除。`,
+        okLabel: "移入回收目录",
+        danger: true,
+      });
+      if (!ok) return;
+    } else {
+      const ok = await confirmMt({
+        title: "开始迁移？",
+        message: `将把 ${s.files} 个片段（共 ${humanSize(s.bytes || 0)}）迁移到：\n${s.dest || ""}\n按“摄像头/日期/原文件名”归档；逐个复制并校验 SHA-256 后才删除源文件，全部完成后切换录像库。失败或取消会自动回滚。`,
+        okLabel: "开始迁移",
+      });
+      if (!ok) return;
+    }
+    try {
+      mtMsg("");
+      const job = await api("/api/maintenance/run", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ task, plan_id: plan.id, confirm: true }),
+      });
+      delete S.mt.plans[task];
+      renderPlan(task, null);
+      if (S.mt.state) S.mt.state.running = job;
+      renderMtRunning();
+      syncMtButtons();
+      if (!S.mt.timer && S.mt.open) S.mt.timer = setInterval(pollMt, 1500);
+    } catch (e) {
+      mtMsg(`启动失败：${e.message}`, "err");
+    }
+  }
+
+  async function cancelMt() {
+    try {
+      await api("/api/maintenance/cancel", {
+        method: "POST", headers: { "Content-Type": "application/json" }, body: "{}",
+      });
+      if (S.mt.state && S.mt.state.running) {
+        S.mt.state.running.cancel_requested = true;
+        el.mtCancel.disabled = true;
+        el.mtCancel.textContent = "取消中…";
+      }
+    } catch (e) {
+      mtMsg(`取消失败：${e.message}`, "err");
+    }
+  }
+
+  function renderMtRunning() {
+    const r = S.mt.state && S.mt.state.running;
+    if (!r) {
+      el.mtRunning.hidden = true;
+      el.mtCancel.disabled = false;
+      el.mtCancel.textContent = "取消任务";
+      return;
+    }
+    el.mtRunning.hidden = false;
+    const label = MT_LABEL[r.task] || r.task;
+    el.mtRunTitle.textContent = `正在${label}…`;
+    let ratio = 0;
+    if (r.task === "migrate" || r.task === "rollback_migration") {
+      if (r.bytes_total > 0) ratio = (r.bytes_done || 0) / r.bytes_total;
+      else if (r.total > 0) ratio = (r.done || 0) / r.total;
+    } else if (r.total > 0) {
+      ratio = (r.done || 0) / r.total;
+    }
+    ratio = Math.max(0, Math.min(1, ratio));
+    const pct = Math.round(ratio * 100);
+    el.mtRunPct.textContent = `${pct}%`;
+    el.mtRunBar.style.width = `${pct}%`;
+    el.mtRunProgress.setAttribute("aria-valuenow", String(pct));
+    const counts = r.total ? `${r.done || 0}/${r.total}` : "准备中";
+    let extra = "";
+    if (r.saved_bytes) extra = ` · 已省下 ${humanSize(r.saved_bytes)}`;
+    if (r.bytes_total && (r.task === "migrate" || r.task === "rollback_migration")) {
+      extra += ` · ${humanSize(r.bytes_done || 0)} / ${humanSize(r.bytes_total)}`;
+    }
+    el.mtRunText.textContent = `${r.current ? r.current + " · " : ""}${counts}${extra}`;
+    el.mtCancel.disabled = !!r.cancel_requested;
+    el.mtCancel.textContent = r.cancel_requested ? "取消中…" : "取消任务";
+  }
+
+  function renderTrash() {
+    const st = S.mt.state;
+    const tr = (st && st.trash) || { batches: [], files: 0, bytes: 0, keep_days: 7 };
+    el.mtTrashMeta.textContent = `${tr.files || 0} 个 · ${humanSize(tr.bytes || 0)} · 回收保留 ${tr.keep_days || 7} 天`;
+    const list = tr.batches || [];
+    if (!list.length) {
+      el.mtTrashList.innerHTML = `<div class="mt-empty">回收站为空</div>`;
+      return;
+    }
+    el.mtTrashList.innerHTML = list.map((b) => `
+      <div class="mt-list-item">
+        <div class="mt-list-main">
+          <div class="mt-list-title">${esc(shortTime(b.created))} · ${b.files} 个 · ${humanSize(b.bytes || 0)}</div>
+          <div class="mt-list-sub">批次 ${esc(b.id)}</div>
+        </div>
+        <div class="mt-list-act"><button class="pill" type="button" data-restore="${esc(b.id)}">恢复</button></div>
+      </div>`).join("");
+    el.mtTrashList.querySelectorAll("[data-restore]").forEach((btn) => {
+      btn.onclick = () => restoreBatch(btn.dataset.restore);
+    });
+    syncMtButtons();
+  }
+
+  async function restoreBatch(batch) {
+    const b = ((S.mt.state?.trash?.batches) || []).find((x) => x.id === batch);
+    const desc = b ? `将把 ${b.files} 个片段（${humanSize(b.bytes || 0)}）从回收目录恢复回原位置。` : "恢复这个回收批次？";
+    const ok = await confirmMt({
+      title: "恢复回收批次？",
+      message: desc + "\n若原位置已经出现同名文件，本次恢复会被拒绝，不会覆盖任何文件。",
+      okLabel: "恢复",
+    });
+    if (!ok) return;
+    try {
+      mtMsg("");
+      const job = await api("/api/maintenance/restore", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ batch }),
+      });
+      if (S.mt.state) S.mt.state.running = job;
+      renderMtRunning();
+      syncMtButtons();
+      if (!S.mt.timer && S.mt.open) S.mt.timer = setInterval(pollMt, 1500);
+    } catch (e) {
+      mtMsg(`恢复失败：${e.message}`, "err");
+    }
+  }
+
+  function renderMigrations() {
+    const list = (S.mt.state && S.mt.state.migrations) || [];
+    if (!list.length) {
+      el.mtMigrateList.innerHTML = `<div class="mt-empty">还没有迁移记录</div>`;
+      return;
+    }
+    const statusText = (s) => ({
+      done: "已完成", rolled_back: "已回滚", rollback_partial: "回滚中断",
+      rollback_failed: "自动回滚失败", running: "进行中", failed: "失败",
+    }[s] || s);
+    el.mtMigrateList.innerHTML = list.slice(0, 8).map((m) => {
+      const stTxt = statusText(m.status);
+      const cls = m.status === "done" ? "ok" : (m.status === "rolled_back" ? "warn" : "fail");
+      const sub = `${m.files} 个 · ${humanSize(m.bytes || 0)}<br>${esc(m.source_root)} → ${esc(m.dest_root)}${m.error ? `<br><span class="mt-status fail">${esc(m.error)}</span>` : ""}`;
+      const act = m.can_rollback
+        ? `<div class="mt-list-act"><button class="pill" type="button" data-rollback="${esc(m.id)}">回滚</button></div>`
+        : `<div class="mt-list-act"><span class="mt-status ${cls}">${esc(stTxt)}</span></div>`;
+      return `<div class="mt-list-item">
+        <div class="mt-list-main">
+          <div class="mt-list-title">${esc(shortTime(m.created))}</div>
+          <div class="mt-list-sub">${sub}</div>
+        </div>
+        ${act}
+      </div>`;
+    }).join("");
+    el.mtMigrateList.querySelectorAll("[data-rollback]").forEach((btn) => {
+      btn.onclick = () => rollbackMigration(btn.dataset.rollback);
+    });
+    syncMtButtons();
+  }
+
+  async function rollbackMigration(id) {
+    const m = ((S.mt.state?.migrations) || []).find((x) => x.id === id);
+    const ok = await confirmMt({
+      title: "回滚这次迁移？",
+      message: `将把 ${m ? m.files : "全部"} 个片段从“${m ? m.dest_root : "目标目录"}”复制回“${m ? m.source_root : "原目录"}”，逐个校验 SHA-256 后删除目标副本，并把录像库切回原目录。`,
+      okLabel: "回滚迁移",
+    });
+    if (!ok) return;
+    try {
+      mtMsg("");
+      const job = await api("/api/maintenance/rollback", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ id }),
+      });
+      if (S.mt.state) S.mt.state.running = job;
+      renderMtRunning();
+      syncMtButtons();
+      if (!S.mt.timer && S.mt.open) S.mt.timer = setInterval(pollMt, 1500);
+    } catch (e) {
+      mtMsg(`回滚失败：${e.message}`, "err");
+    }
+  }
+
+  function historySummary(h) {
+    const s = h.summary || {};
+    if (h.task === "compress") return `压缩 ${s.compressed || 0} 个，跳过 ${s.skipped || 0} 个，失败 ${s.failed || 0} 个，省下 ${humanSize(s.saved || 0)}`;
+    if (h.task === "cleanup") return `移入回收目录 ${s.moved != null ? s.moved : (s.files || 0)} 个，彻底清除过期 ${((s.purged || {}).files) || 0} 个`;
+    if (h.task === "migrate") return `已迁移 ${s.files || 0} 个到 ${s.dest || "新目录"}`;
+    if (h.task === "restore") return `已恢复 ${s.files || 0} 个`;
+    if (h.task === "rollback_migration") return `已回滚 ${s.files || 0} 个`;
+    return `${h.files || 0} 个`;
+  }
+
+  function renderHistory() {
+    const hist = (S.mt.state && S.mt.state.history) || [];
+    if (!hist.length) {
+      el.mtHistory.innerHTML = `<div class="mt-empty">还没有维护操作记录</div>`;
+      return;
+    }
+    el.mtHistory.innerHTML = hist.slice(0, 8).map((h) => {
+      const stTxt = MT_STATUS[h.status] || h.status;
+      const cls = h.status === "done" ? "ok" : (h.status === "cancelled" ? "warn" : "fail");
+      const when = shortTime(h.finished || h.started);
+      const sum = h.status === "failed" && h.error ? h.error : historySummary(h);
+      return `<div class="mt-list-item">
+        <div class="mt-list-main">
+          <div class="mt-list-title">${esc(MT_LABEL[h.task] || h.task)} · ${h.manual ? "手动" : "定时"} · ${when}</div>
+          <div class="mt-list-sub">${esc(sum)}</div>
+        </div>
+        <div class="mt-list-act"><span class="mt-status ${cls}">${esc(stTxt)}</span></div>
+      </div>`;
+    }).join("");
+  }
+
+  function syncMtButtons() {
+    if (!el.mtModal) return;
+    const busy = !!(S.mt.state && S.mt.state.running) || !!S.mt.previewing;
+    el.mtModal.querySelectorAll(".mt-field input, .mt-field select, .switch input, #mtMigratePick").forEach((n) => {
+      n.disabled = busy;
+    });
+    ["compress", "cleanup", "migrate"].forEach((task) => {
+      const p = MT_PREVIEW_EL[task], r = MT_RUN_EL[task];
+      if (p) p.disabled = busy;
+      if (r) {
+        const plan = S.mt.plans[task];
+        const bad = !plan || !(plan.summary && plan.summary.files) || (task === "migrate" && !!plan.summary.conflicts);
+        r.disabled = busy || bad;
+      }
+    });
+    el.mtTrashList.querySelectorAll("button").forEach((b) => { b.disabled = busy; });
+    el.mtMigrateList.querySelectorAll("button").forEach((b) => { b.disabled = busy; });
+    el.mtCancel.disabled = busy ? !!(S.mt.state?.running?.cancel_requested) : false;
+  }
+
+  async function pollMt() {
+    if (!S.mt.open || S.mt.pollBusy) return;
+    S.mt.pollBusy = true;
+    const prev = S.mt.state;
+    const prevRunning = !!prev?.running;
+    try {
+      const st = await api("/api/maintenance");
+      const nowRunning = !!st.running;
+      applyMtState(st);
+      if (prevRunning && !nowRunning) {
+        S.mt.plans = {};
+        ["compress", "cleanup", "migrate"].forEach((t) => renderPlan(t, null));
+        fillMtForm(st);
+        const h = (st.history || [])[0];
+        if (h && h.id !== S.mt.lastFinished) {
+          S.mt.lastFinished = h.id;
+          const msg = h.status === "failed"
+            ? `${MT_LABEL[h.task] || h.task}失败：${h.error || "未知错误"}`
+            : h.status === "cancelled"
+              ? `${MT_LABEL[h.task] || h.task}已取消`
+              : `${MT_LABEL[h.task] || h.task}完成：${historySummary(h)}`;
+          mtMsg(msg, h.status === "failed" ? "err" : "ok");
+        }
+        await reloadAfterMaintenance();
+      }
+    } catch (e) {
+      if (S.mt.open) mtMsg(`读取维护状态失败：${e.message}`, "err");
+    } finally {
+      S.mt.pollBusy = false;
+      syncMtButtons();
+    }
+  }
+
+  async function refreshMt(fillForm = false) {
+    try {
+      const st = await api("/api/maintenance");
+      applyMtState(st);
+      if (fillForm) fillMtForm(st);
+      // 预览计划已不在服务端状态里，刷新时继续保留当前会话中尚未执行的预览
+      ["compress", "cleanup", "migrate"].forEach((task) => {
+        if (S.mt.plans[task]) renderPlan(task, S.mt.plans[task]);
+      });
+      return st;
+    } catch (e) {
+      mtMsg(`读取维护状态失败：${e.message}`, "err");
+      return null;
+    }
+  }
+
+  async function reloadAfterMaintenance() {
+    try {
+      S.cfg = await api("/api/config");
+      renderStats();
+      if (!S.cfg.root) return;
+      if (S.cfg.scanning) { await pollScan(); return; }
+      resetPlayer();
+      await loadDays();
+    } catch (e) {
+      toast(`刷新录像库失败：${e.message}`, 4000);
+    }
+  }
+
+  async function openMaintenance() {
+    if (!el.mtModal) return;
+    S.mt.prevFocus = document.activeElement;
+    S.mt.open = true;
+    el.side.classList.remove("open");
+    el.mtModal.hidden = false;
+    setMtTab(S.mt.tab || "compress");
+    mtMsg("");
+    const prevTop = S.mt.lastFinished;
+    const st = await refreshMt(true);
+    if (st) {
+      const top = (st.history || [])[0]?.id || null;
+      if (prevTop === null) S.mt.lastFinished = top;
+      else if (top !== prevTop && !st.running) {
+        S.mt.lastFinished = top;
+        await reloadAfterMaintenance();
+      }
+    }
+    if (!S.mt.timer) S.mt.timer = setInterval(pollMt, 1500);
+    setTimeout(() => { try { el.mtClose.focus(); } catch (_) {} }, 40);
+  }
+
+  function closeMaintenance() {
+    if (!S.mt.open) return;
+    if (!el.mtConfirm.hidden) closeMtConfirm(false);
+    S.mt.open = false;
+    el.mtModal.hidden = true;
+    if (S.mt.timer) { clearInterval(S.mt.timer); S.mt.timer = null; }
+    if (S.mt.prevFocus && S.mt.prevFocus.focus) {
+      try { S.mt.prevFocus.focus(); } catch (_) {}
+    }
+  }
+
+  function setMigrateDest(path) {
+    return api("/api/maintenance/config", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ migrate: { dest: path } }),
+    }).then((st) => {
+      applyMtState(st);
+      delete S.mt.plans.migrate;
+      renderPlan("migrate", null);
+      fillMtForm(st);
+      mtMsg(`目标目录已设为：${path}`, "ok");
+    }).catch((e) => {
+      mtMsg(`保存目标目录失败：${e.message}`, "err");
+      toast(`保存目标目录失败：${e.message}`, 4000);
+    });
+  }
+
+  function bindMaintenance() {
+    initMtEls();
+    el.mtBtn.onclick = openMaintenance;
+    el.mtBtnSide.onclick = openMaintenance;
+    el.mtClose.onclick = closeMaintenance;
+    el.mtModal.addEventListener("click", (e) => {
+      if (e.target === el.mtModal) closeMaintenance();
+    });
+    el.mtConfirmCancel.onclick = () => closeMtConfirm(false);
+    el.mtConfirmOk.onclick = () => closeMtConfirm(true);
+    el.mtConfirm.addEventListener("click", (e) => {
+      if (e.target === el.mtConfirm) closeMtConfirm(false);
+    });
+
+    el.mtTabs.forEach((btn, i) => {
+      btn.onclick = () => setMtTab(btn.dataset.tab);
+      btn.addEventListener("keydown", (e) => {
+        if (e.key !== "ArrowLeft" && e.key !== "ArrowRight" && e.key !== "Home" && e.key !== "End") return;
+        e.preventDefault();
+        const order = ["compress", "cleanup", "migrate"];
+        let idx = order.indexOf(btn.dataset.tab);
+        if (e.key === "ArrowRight") idx = (idx + 1) % order.length;
+        else if (e.key === "ArrowLeft") idx = (idx - 1 + order.length) % order.length;
+        else if (e.key === "Home") idx = 0;
+        else idx = order.length - 1;
+        setMtTab(order[idx], true);
+      });
+    });
+
+    const compressNodes = [el.mtCompressEnabled, el.mtCompressTime, el.mtCompressAge,
+      el.mtCompressMinMb, el.mtCompressHeight, el.mtCompressCrf];
+    const cleanupNodes = [el.mtCleanupEnabled, el.mtCleanupTime, el.mtCleanupKeep, el.mtCleanupTrashDays];
+    const migrateNodes = [el.mtMigrateEnabled, el.mtMigrateTime];
+    compressNodes.forEach((n) => n.addEventListener("change", () => onMtChange("compress")));
+    cleanupNodes.forEach((n) => n.addEventListener("change", () => onMtChange("cleanup")));
+    migrateNodes.forEach((n) => n.addEventListener("change", () => onMtChange("migrate")));
+
+    el.mtCompressPreview.onclick = () => previewMt("compress");
+    el.mtCleanupPreview.onclick = () => previewMt("cleanup");
+    el.mtMigratePreview.onclick = () => previewMt("migrate");
+    el.mtCompressRun.onclick = () => runMt("compress");
+    el.mtCleanupRun.onclick = () => runMt("cleanup");
+    el.mtMigrateRun.onclick = () => runMt("migrate");
+    el.mtCancel.onclick = cancelMt;
+    el.mtMigratePick.onclick = () => {
+      const dest = (S.mt.state?.config?.migrate?.dest) || "";
+      openFolderPicker("选择迁移目标目录（需在当前录像目录之外，且已获授权）", {
+        mode: "dest",
+        initial: dest || (S.cfg && S.cfg.root) || "",
+        onPick: async (path) => { await setMigrateDest(path); },
+      });
+    };
+  }
+
   /* ------------------------------- 启动 ----------------------------- */
   bindEncoder();
   bindVideo();
   bindControls();
   bindFilter();
   bindFolder();
+  bindMaintenance();
   initTimeline();
   boot();
 
@@ -1766,6 +2537,6 @@
   window.__cam = {
     S, seekTo, startSeg, currentAbs, selectDay, positionEmpty,
     zoomIn, zoomOut, fitDay, setView, tlXToSec,
-    openFolderPicker, fsGoto, applyFilter, pollScan, setEncoderMode,
+    openFolderPicker, fsGoto, applyFilter, pollScan, setEncoderMode, openMaintenance,
   };
 })();

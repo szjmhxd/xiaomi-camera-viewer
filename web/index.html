@@ -55,6 +55,7 @@
     </div>
 
     <div class="side-foot">
+      <button class="ghost-btn only-mobile" id="btnMaintenanceSide" type="button">录像维护</button>
       <button class="ghost-btn" id="btnFolder2">更换文件夹</button>
       <button class="ghost-btn" id="btnRefresh">重新扫描</button>
     </div>
@@ -101,6 +102,13 @@
             <p class="enc-note">选择会立即保存，新播放的片段和导出视频使用该方式；硬件模式会同时启用硬件解码，失败时自动回退到软件解码或 CPU。</p>
           </div>
         </div>
+        <button class="icon-btn" id="btnMaintenance" type="button" title="录像维护（压缩 / 清理 / 迁移）" aria-label="录像维护">
+          <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor"
+               stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M4 7h8M16 7h4M4 12h3M11 12h9M4 17h9M17 17h3"/>
+            <circle cx="14" cy="7" r="2"/><circle cx="9" cy="12" r="2"/><circle cx="15" cy="17" r="2"/>
+          </svg>
+        </button>
         <button class="icon-btn" id="btnStandalone" title="在新页面独立打开回放台" aria-label="独立页面打开">
           <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor"
                stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -237,6 +245,150 @@
       <button class="pill" id="fsCancel">取消</button>
       <button class="pill on" id="fsOk">用这个文件夹</button>
     </footer>
+  </div>
+</div>
+
+
+<!-- 录像维护 -->
+<div class="modal-mask" id="mtModal" hidden>
+  <div class="modal mt-modal" role="dialog" aria-modal="true" aria-labelledby="mtTitle">
+    <header class="mt-head">
+      <div class="mt-head-txt">
+        <h3 id="mtTitle">录像维护</h3>
+        <p class="mt-lead">所有操作默认关闭。涉及原始录像的操作会先列出清单，确认后才执行。</p>
+      </div>
+      <button class="icon-btn" id="mtClose" type="button" title="关闭" aria-label="关闭录像维护">✕</button>
+    </header>
+
+    <div class="mt-tabs" role="tablist" aria-label="录像维护任务">
+      <button class="mt-tab on" id="mtTabCompress" type="button" role="tab" aria-selected="true"
+              aria-controls="mtPanelCompress" data-tab="compress">定时压缩</button>
+      <button class="mt-tab" id="mtTabCleanup" type="button" role="tab" aria-selected="false"
+              aria-controls="mtPanelCleanup" data-tab="cleanup" tabindex="-1">定时清理</button>
+      <button class="mt-tab" id="mtTabMigrate" type="button" role="tab" aria-selected="false"
+              aria-controls="mtPanelMigrate" data-tab="migrate" tabindex="-1">目录迁移</button>
+    </div>
+
+    <div class="mt-msg" id="mtMsg" role="status" aria-live="polite" hidden></div>
+
+    <div class="mt-running" id="mtRunning" hidden aria-live="polite">
+      <div class="mt-running-head">
+        <b id="mtRunTitle">正在执行…</b>
+        <span id="mtRunPct"></span>
+      </div>
+      <div class="mt-progress" role="progressbar" id="mtRunProgress" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+        <i id="mtRunBar"></i>
+      </div>
+      <div class="mt-running-foot">
+        <span id="mtRunText"></span>
+        <button class="pill" id="mtCancel" type="button">取消任务</button>
+      </div>
+    </div>
+
+    <div class="mt-body" id="mtBody">
+      <section class="mt-panel" id="mtPanelCompress" role="tabpanel" aria-labelledby="mtTabCompress">
+        <div class="mt-row">
+          <div class="mt-row-main">
+            <div class="mt-row-title">每日定时压缩</div>
+            <p class="mt-row-desc">低峰时段用 CPU 重新编码为 H.264，保留原文件名与时间戳。先写临时文件并校验完整，压不小就保持原样。</p>
+          </div>
+          <div class="mt-row-ctl">
+            <span class="mt-state" id="mtCompressState">已关闭</span>
+            <label class="switch"><input type="checkbox" id="mtCompressEnabled" role="switch" aria-label="每日定时压缩"><span class="switch-track" aria-hidden="true"></span></label>
+          </div>
+        </div>
+        <div class="mt-fields">
+          <label class="mt-field"><span>执行时间</span><input type="time" id="mtCompressTime"></label>
+          <label class="mt-field"><span>仅处理早于（天）</span><input type="number" id="mtCompressAge" min="0" max="3650" step="1" inputmode="numeric"></label>
+          <label class="mt-field"><span>仅处理大于（MB）</span><input type="number" id="mtCompressMinMb" min="0" max="10240" step="1" inputmode="numeric"></label>
+          <label class="mt-field"><span>目标分辨率</span>
+            <select id="mtCompressHeight"><option value="480">480p</option><option value="720">720p</option><option value="1080">1080p</option></select>
+          </label>
+          <label class="mt-field"><span>压缩质量</span>
+            <select id="mtCompressCrf">
+              <option value="24">高（CRF 24）</option><option value="26">较高（CRF 26）</option>
+              <option value="28">均衡（CRF 28）</option><option value="30">更小（CRF 30）</option>
+            </select>
+          </label>
+        </div>
+        <p class="mt-tip" id="mtCompressMeta">已压缩记录：—</p>
+        <div class="mt-actions">
+          <button class="pill" id="mtCompressPreview" type="button">预览清单</button>
+          <button class="pill on" id="mtCompressRun" type="button" disabled>开始压缩</button>
+        </div>
+        <div class="mt-plan" id="mtCompressPlan"></div>
+      </section>
+
+      <section class="mt-panel" id="mtPanelCleanup" role="tabpanel" aria-labelledby="mtTabCleanup" hidden>
+        <div class="mt-row">
+          <div class="mt-row-main">
+            <div class="mt-row-title">每日定时清理</div>
+            <p class="mt-row-desc">删除早于保留天数的录像。删除前先移入当前录像目录下的回收目录，可按批次恢复；超过回收保留期后才会彻底删除。</p>
+          </div>
+          <div class="mt-row-ctl">
+            <span class="mt-state" id="mtCleanupState">已关闭</span>
+            <label class="switch"><input type="checkbox" id="mtCleanupEnabled" role="switch" aria-label="每日定时清理"><span class="switch-track" aria-hidden="true"></span></label>
+          </div>
+        </div>
+        <div class="mt-fields">
+          <label class="mt-field"><span>执行时间</span><input type="time" id="mtCleanupTime"></label>
+          <label class="mt-field"><span>保留录像（天）</span><input type="number" id="mtCleanupKeep" min="1" max="3650" step="1" inputmode="numeric"></label>
+          <label class="mt-field"><span>回收目录保留（天）</span><input type="number" id="mtCleanupTrashDays" min="1" max="365" step="1" inputmode="numeric"></label>
+        </div>
+        <div class="mt-actions">
+          <button class="pill" id="mtCleanupPreview" type="button">预览待清理清单</button>
+          <button class="pill danger-pill" id="mtCleanupRun" type="button" disabled>移入回收目录</button>
+        </div>
+        <div class="mt-plan" id="mtCleanupPlan"></div>
+        <div class="mt-sec-head"><span>回收站</span><span class="mt-sec-note" id="mtTrashMeta"></span></div>
+        <div class="mt-list" id="mtTrashList"></div>
+      </section>
+
+      <section class="mt-panel" id="mtPanelMigrate" role="tabpanel" aria-labelledby="mtTabMigrate" hidden>
+        <div class="mt-row">
+          <div class="mt-row-main">
+            <div class="mt-row-title">整理到新目录</div>
+            <p class="mt-row-desc">把当前录像按“摄像头 / 日期 / 原文件名”归档到新目录。逐个复制并校验 SHA-256 后才删除源文件；全部完成后自动切换录像库，失败或取消会自动回滚。</p>
+          </div>
+          <div class="mt-row-ctl">
+            <span class="mt-state" id="mtMigrateState">已关闭</span>
+            <label class="switch"><input type="checkbox" id="mtMigrateEnabled" role="switch" aria-label="每日定时目录迁移"><span class="switch-track" aria-hidden="true"></span></label>
+          </div>
+        </div>
+        <div class="mt-fields mt-fields-migrate">
+          <label class="mt-field"><span>执行时间</span><input type="time" id="mtMigrateTime"></label>
+        </div>
+        <div class="mt-dest">
+          <div class="mt-dest-info"><span>目标目录</span><code id="mtMigrateDest">未选择</code></div>
+          <button class="pill" id="mtMigratePick" type="button">选择目录</button>
+        </div>
+        <p class="mt-tip">目录结构：<code id="mtMigrateLayout">&lt;目标&gt;/&lt;摄像头&gt;/&lt;日期&gt;/&lt;原文件名&gt;</code>。目标目录不能与当前录像目录相同或互相嵌套。</p>
+        <div class="mt-actions">
+          <button class="pill" id="mtMigratePreview" type="button">预览迁移清单</button>
+          <button class="pill on" id="mtMigrateRun" type="button" disabled>开始迁移</button>
+        </div>
+        <div class="mt-plan" id="mtMigratePlan"></div>
+        <div class="mt-sec-head"><span>迁移记录</span><span class="mt-sec-note">已完成的迁移可回滚</span></div>
+        <div class="mt-list" id="mtMigrateList"></div>
+      </section>
+
+      <section class="mt-panel mt-history-panel" aria-label="最近操作">
+        <div class="mt-sec-head"><span>最近操作</span><span class="mt-sec-note" id="mtCompressedMeta"></span></div>
+        <div class="mt-list" id="mtHistory"></div>
+      </section>
+    </div>
+  </div>
+</div>
+
+<!-- 维护操作确认 -->
+<div class="modal-mask mt-confirm-mask" id="mtConfirm" hidden>
+  <div class="modal mt-confirm" role="alertdialog" aria-modal="true" aria-labelledby="mtConfirmTitle" aria-describedby="mtConfirmBody">
+    <h3 id="mtConfirmTitle">确认操作</h3>
+    <p class="modal-sub" id="mtConfirmBody"></p>
+    <div class="modal-act">
+      <button class="pill" id="mtConfirmCancel" type="button">取消</button>
+      <button class="pill on" id="mtConfirmOk" type="button">确认</button>
+    </div>
   </div>
 </div>
 

@@ -43,7 +43,7 @@ from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-VERSION = "1.9.0"
+VERSION = "1.10.0"
 
 
 def base_path() -> str:
@@ -281,6 +281,43 @@ def human_size(n: float) -> str:
             return f"{n:.1f} {unit}"
         n /= 1024
     return f"{n:.1f} TB"
+
+
+def dir_writable(path) -> bool:
+    """实际尝试创建并删除一个隐藏探针文件，确认应用对该目录有读写权限。"""
+    p = Path(path)
+    try:
+        if not p.is_dir():
+            return False
+        probe = p / f".cam-viewer-write-test-{os.getpid()}-{uuid.uuid4().hex[:6]}"
+        with open(probe, "wb") as f:
+            f.write(b"ok")
+        try:
+            probe.unlink()
+        except OSError:
+            return False
+        return True
+    except OSError:
+        return False
+
+
+def local_now_info() -> dict:
+    """服务进程当前本地时间与时区，用于让用户确认定时任务按哪个时区执行。"""
+    now = datetime.now().astimezone()
+    off = now.utcoffset()
+    total_min = int(off.total_seconds() // 60) if off is not None else 0
+    sign = "+" if total_min >= 0 else "-"
+    total_min = abs(total_min)
+    tz_offset = f"UTC{sign}{total_min // 60:02d}:{total_min % 60:02d}"
+    tz_name = os.environ.get("TZ") or time.tzname[time.localtime().tm_isdst] or tz_offset
+    return {
+        "epoch": int(time.time()),
+        "text": now.strftime("%Y-%m-%d %H:%M:%S"),
+        "date": now.strftime("%Y-%m-%d"),
+        "time": now.strftime("%H:%M"),
+        "tz": tz_offset,
+        "tz_name": tz_name,
+    }
 
 
 def default_cache_dir() -> Path:
@@ -533,8 +570,12 @@ def list_subdirs(path: Path) -> list[dict]:
             except OSError:
                 mtime = 0
             has_video = _quick_has_mp4(e.path, 2, budget) if budget[0] > 0 else False
+            try:
+                writable = os.access(e.path, os.R_OK | os.W_OK | os.X_OK)
+            except OSError:
+                writable = False
             items.append({"name": name, "path": e.path, "video": has_video,
-                          "mtime": int(mtime)})
+                          "mtime": int(mtime), "writable": bool(writable)})
     items.sort(key=lambda x: (not x["video"], x["name"].lower()))
     return items
 
@@ -600,13 +641,17 @@ def parse_rel_time(text: str) -> int | None:
 # --------------------------------------------------------------------------
 
 class Segment:
-    __slots__ = ("sid", "uid", "cam", "path", "start", "size", "dur", "day", "rel")
+    __slots__ = ("sid", "uid", "cam", "path", "start", "size", "dur", "day", "rel",
+                 "sub", "root")
 
-    def __init__(self, sid: str, cam: str, path: str, start: int, size: int, dur: float):
-        self.sid = sid            # 相对路径，用于接口定位
+    def __init__(self, sid: str, cam: str, path: str, start: int, size: int, dur: float,
+                 root: str = "", sub: str | None = None):
+        self.sid = sid            # 相对路径（关联目录带 @hash 前缀），用于接口定位
         self.uid = os.path.normcase(path)   # 绝对路径，用于缓存键（换目录也不会撞）
         self.cam = cam
         self.path = path
+        self.root = root          # 所属扫描根目录，用于迁移/清理定位
+        self.sub = sub if sub is not None else sid   # 相对所属扫描根的路径
         self.start = start
         self.size = size
         self.dur = dur
@@ -615,7 +660,8 @@ class Segment:
         self.rel = dt.hour * 3600 + dt.minute * 60 + dt.second
 
     def api(self) -> dict:
-        return {"id": self.sid, "s": self.rel, "t": round(self.dur, 2), "sz": self.size}
+        return {"id": self.sid, "s": self.rel, "t": round(self.dur, 2),
+                "sz": self.size, "cam": self.cam}
 
 
 class Index:
@@ -625,9 +671,10 @@ class Index:
     这里统一用 os.scandir 的 DirEntry.stat()，它复用目录枚举时已有的元数据。
     """
 
-    def __init__(self, root: Path, cache_dir: Path):
-        self.root = root
+    def __init__(self, root: Path, cache_dir: Path, linked_roots=None):
+        self.root = Path(root)
         self.cache_dir = cache_dir
+        self.linked_roots = [dict(x) for x in (linked_roots or [])]
         self.lock = threading.RLock()
         self.segs: list[Segment] = []
         self.by_id: dict[str, Segment] = {}
@@ -670,50 +717,71 @@ class Index:
         segs: list[Segment] = []
         skipped = 0
         cams: set[str] = set()
-        stack = [self.root]
-        root_str = str(self.root)
         self.progress = 0
 
-        while stack:
-            d = stack.pop()
-            meta = load_sources(str(d))
-            try:
-                it = os.scandir(d)
-            except OSError:
+        scans: list[tuple[Path, str, str]] = [(self.root, "", "")]
+        for ent in self.linked_roots:
+            p = str(ent.get("path") or "").strip()
+            if not p:
                 continue
-            with it:
-                for e in it:
-                    try:
-                        self.progress += 1
-                        if e.is_dir(follow_symlinks=False):
-                            if e.name in (".git", "node_modules", "#recycle", "@eaDir", ".cam-viewer-recycle", ".cam-viewer-tmp"):
-                                continue
-                            stack.append(Path(e.path))
-                            continue
-                        if not e.is_file(follow_symlinks=False):
-                            continue
-                        if not e.name.lower().endswith(".mp4"):
-                            continue
-                        st = e.stat()
-                        if st.st_size < 1024:          # 0 字节 / 拷贝中断的残片
-                            skipped += 1
-                            continue
-                        m = NAME_RE.match(e.name)
-                        info = meta.get(e.name)
-                        if m:
-                            start = int(m.group(3))
-                        elif info:
-                            start = info[0]
-                        else:
-                            start = int(st.st_mtime)
-                        rel = os.path.relpath(e.path, root_str).replace("\\", "/")
-                        cam = rel.split("/")[0] if "/" in rel else "default"
-                        cams.add(cam)
-                        dur = self.durations.get(rel) or (info[1] if info else 60.0)
-                        segs.append(Segment(rel, cam, e.path, start, st.st_size, dur))
-                    except OSError:
-                        continue
+            tag = hashlib.sha1(os.path.normcase(os.path.abspath(p)).encode("utf-8")).hexdigest()[:8]
+            scans.append((Path(p), f"@{tag}/", str(ent.get("camera") or "").strip()))
 
+        for scan_root, prefix, fixed_cam in scans:
+            stack = [scan_root]
+            root_str = str(scan_root)
+            while stack:
+                d = stack.pop()
+                meta = load_sources(str(d))
+                try:
+                    it = os.scandir(d)
+                except OSError:
+                    continue
+                with it:
+                    for e in it:
+                        try:
+                            self.progress += 1
+                            if e.is_dir(follow_symlinks=False):
+                                if e.name in (".git", "node_modules", "#recycle", "@eaDir", ".cam-viewer-recycle", ".cam-viewer-tmp"):
+                                    continue
+                                stack.append(Path(e.path))
+                                continue
+                            if not e.is_file(follow_symlinks=False):
+                                continue
+                            if not e.name.lower().endswith(".mp4"):
+                                continue
+                            st = e.stat()
+                            if st.st_size < 1024:          # 0 字节 / 拷贝中断的残片
+                                skipped += 1
+                                continue
+                            m = NAME_RE.match(e.name)
+                            info = meta.get(e.name)
+                            if m:
+                                start = int(m.group(3))
+                            elif info:
+                                start = info[0]
+                            else:
+                                start = int(st.st_mtime)
+                            sub = os.path.relpath(e.path, root_str).replace("\\", "/")
+                            sid = prefix + sub
+                            cam = fixed_cam or (sub.split("/")[0] if "/" in sub else "default")
+                            cams.add(cam)
+                            dur = self.durations.get(sid) or (info[1] if info else 60.0)
+                            segs.append(Segment(sid, cam, e.path, start, st.st_size, dur,
+                                                root=root_str, sub=sub))
+                        except OSError:
+                            continue
+
+        # 关联目录可能与主目录有重复文件（用户手动链接时已拦截嵌套，这里再按绝对路径兜底）
+        seen_paths: set[str] = set()
+        unique: list[Segment] = []
+        for s in segs:
+            key = os.path.normcase(os.path.abspath(s.path))
+            if key in seen_paths:
+                continue
+            seen_paths.add(key)
+            unique.append(s)
+        segs = unique
         segs.sort(key=lambda s: s.start)
         by_day: dict[str, list[Segment]] = {}
         by_id: dict[str, Segment] = {}
@@ -1082,7 +1150,7 @@ class Encoder:
         return [False]
 
     def _cmd(self, src: str, ss: float | None, dur: float | None,
-             hw: bool | None = None) -> list[str]:
+             hw: bool | None = None, height: int | None = None) -> list[str]:
         mode = self.active
         cmd = self.ffmpeg_head(mode)
         cmd += self.decode_args(mode, hw)
@@ -1092,14 +1160,14 @@ class Encoder:
         if dur and dur > 0:
             cmd += ["-t", f"{dur:.3f}"]
         cmd += ["-map", "0:v:0", "-map", "0:a:0?"]
-        cmd += self.encode_args(mode)
+        cmd += self.encode_args(mode, height)
         cmd += ["-c:a", "aac", "-b:a", "64k", "-ac", "1", "-ar", "16000"]
         return cmd
 
     def stream(self, src: str, ss: float | None, dur: float | None,
-               hw: bool | None = None) -> subprocess.Popen:
+               hw: bool | None = None, height: int | None = None) -> subprocess.Popen:
         """fMP4 流式输出，首字节约 1 秒，用于立即起播。"""
-        cmd = self._cmd(src, ss, dur, hw=hw)
+        cmd = self._cmd(src, ss, dur, hw=hw, height=height)
         cmd += ["-movflags", "frag_keyframe+empty_moov+default_base_moof",
                 "-f", "mp4", "pipe:1"]
         return subprocess.Popen(
@@ -1107,7 +1175,8 @@ class Encoder:
             creationflags=CREATE_NO_WINDOW,
         )
 
-    def open_stream(self, src: str, ss: float | None, dur: float | None):
+    def open_stream(self, src: str, ss: float | None, dur: float | None,
+                    height: int | None = None):
         """启动流式转码并预读第一块数据。
 
         硬件解码失败通常会在输出任何字节前退出，这里在发送响应头之前就探测到，
@@ -1115,7 +1184,7 @@ class Encoder:
         """
         last_hw: bool | None = None
         for hw in self.hw_attempts():
-            proc = self.stream(src, ss, dur, hw=hw)
+            proc = self.stream(src, ss, dur, hw=hw, height=height)
             last_hw = hw
             first = b""
             try:
@@ -1268,9 +1337,110 @@ class App:
         self.scan_error = ""
         cfg = load_config(cache_dir)
         self.recent: list[str] = [p for p in cfg.get("recent", []) if isinstance(p, str)]
+        self.linked_roots: list[dict] = self._norm_linked_roots(cfg.get("linked_roots"))
         if root is not None:
             self.set_root(root, wait=True)
         self.maintenance = Maintenance(self)
+
+    @staticmethod
+    def _norm_linked_roots(raw) -> list[dict]:
+        """关联目录列表，格式 [{path, camera}]；兼容旧字符串写法。"""
+        out: list[dict] = []
+        seen: set[str] = set()
+        if not isinstance(raw, list):
+            return out
+        for item in raw:
+            if isinstance(item, str):
+                path, camera = item, ""
+            elif isinstance(item, dict):
+                path, camera = item.get("path"), item.get("camera")
+            else:
+                continue
+            path = str(path or "").strip()
+            if not path or not os.path.isabs(path):
+                continue
+            p = Path(os.path.normpath(path))
+            key = _norm_real(p)
+            if key in seen:
+                continue
+            seen.add(key)
+            cam = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", str(camera or "")).strip(" .")[:80]
+            out.append({"path": str(p), "camera": cam})
+        return out
+
+    @staticmethod
+    def _roots_overlap(a, b) -> bool:
+        an, bn = _norm_real(a), _norm_real(b)
+        sep = os.sep
+        return an == bn or an.startswith(bn.rstrip(sep) + sep) or bn.startswith(an.rstrip(sep) + sep)
+
+    def _active_linked_roots(self) -> list[dict]:
+        if not self.root:
+            return []
+        out = []
+        for ent in self.linked_roots:
+            p = Path(ent["path"])
+            try:
+                if not p.is_dir() or not path_allowed(p, self.cache_dir):
+                    continue
+            except OSError:
+                continue
+            if self._roots_overlap(p, self.root):
+                continue
+            out.append({"path": str(p), "camera": ent.get("camera", "")})
+        return out
+
+    def scan_roots(self) -> list[Path]:
+        roots = [Path(self.root)] if self.root else []
+        roots += [Path(x["path"]) for x in self._active_linked_roots()]
+        return roots
+
+    def _save_root_cfg(self) -> None:
+        cfg = load_config(self.cache_dir)
+        if self.root:
+            cfg["root"] = str(self.root)
+        cfg["recent"] = self.recent
+        cfg["linked_roots"] = self.linked_roots
+        save_config(self.cache_dir, cfg)
+
+    def link_root(self, path, camera: str = "", wait: bool = False) -> dict:
+        if not self.root:
+            raise RuntimeError("请先选择录像目录")
+        target = Path(os.path.normpath(os.path.expanduser(str(path or "").strip())))
+        if not target.is_dir():
+            raise NotADirectoryError(str(target))
+        if not path_allowed(target, self.cache_dir):
+            raise PermissionError("关联目录不在授权目录内")
+        if not dir_writable(target):
+            raise PermissionError("关联目录没有读写权限，请选择可写文件夹")
+        key = _norm_real(target)
+        existing = next((e for e in self.linked_roots if _norm_real(e["path"]) == key), None)
+        for other in self.scan_roots():
+            # 已在关联列表里的目录允许更新“归入摄像头”，只拦截与其他目录的嵌套
+            if existing is not None and _norm_real(other) == key:
+                continue
+            if self._roots_overlap(target, other):
+                raise ValueError("关联目录不能与当前录像目录或已关联目录相同或互相嵌套")
+        cam = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", str(camera or "")).strip(" .")[:80]
+        if existing is not None:
+            existing["camera"] = cam
+            existing["path"] = str(target)
+        else:
+            self.linked_roots.append({"path": str(target), "camera": cam})
+        self._save_root_cfg()
+        self.set_root(self.root, wait=wait)
+        return self.status()
+
+    def unlink_root(self, path, wait: bool = False) -> dict:
+        target = _norm_real(path)
+        before = len(self.linked_roots)
+        self.linked_roots = [e for e in self.linked_roots if _norm_real(e["path"]) != target]
+        if len(self.linked_roots) == before:
+            raise ValueError("关联目录不存在")
+        self._save_root_cfg()
+        if self.root:
+            self.set_root(self.root, wait=wait)
+        return self.status()
 
     # -- 切换目录 ---------------------------------------------------------
     def set_root(self, path, wait: bool = False) -> dict:
@@ -1289,7 +1459,7 @@ class App:
             if self.scanning:
                 raise RuntimeError("正在扫描上一个目录，请稍候")
             self.root = target
-            self.index = Index(target, self.cache_dir)
+            self.index = Index(target, self.cache_dir, self._active_linked_roots())
             self.scanning = True
             self.scan_error = ""
 
@@ -1314,10 +1484,7 @@ class App:
         s = str(path)
         self.recent = [s] + [p for p in self.recent if p.lower() != s.lower()]
         self.recent = self.recent[:8]
-        cfg = load_config(self.cache_dir)
-        cfg["root"] = s
-        cfg["recent"] = self.recent
-        save_config(self.cache_dir, cfg)
+        self._save_root_cfg()
 
     # -- 状态 -------------------------------------------------------------
     def root_allowed(self) -> bool:
@@ -1326,6 +1493,7 @@ class App:
     def status(self) -> dict:
         idx = self.index
         root_ok = bool(self.root) and path_allowed(self.root, self.cache_dir)
+        linked = self._active_linked_roots() if root_ok else []
         return {
             "root": str(self.root) if root_ok else None,
             "name": self.root.name if root_ok else None,
@@ -1333,6 +1501,7 @@ class App:
             "error": self.scan_error if root_ok else "",
             "stats": idx.stats() if (idx and root_ok) else None,
             "recent": [p for p in self.recent if path_allowed(p, self.cache_dir)],
+            "linked_roots": linked,
         }
 
 
@@ -1348,7 +1517,8 @@ MT_TASK_LABELS = {"compress": "压缩", "cleanup": "清理", "migrate": "迁移"
 DEFAULT_MAINT_CONFIG = {
     "compress": {"enabled": False, "time": "02:00", "min_age_days": 3,
                  "height": 480, "crf": 28, "fps": 15, "min_mb": 10},
-    "cleanup": {"enabled": False, "time": "03:00", "keep_days": 30, "trash_days": 7},
+    "cleanup": {"enabled": False, "time": "03:00", "keep_days": 30, "trash_days": 7,
+                "mode": "recycle", "max_gb": 0},
     "migrate": {"enabled": False, "time": "04:00", "dest": ""},
 }
 HHMM_RE = re.compile(r"^([01]\d|2[0-3]):[0-5]\d$")
@@ -1501,6 +1671,18 @@ class Maintenance:
             raise ValueError(f"{name} 需在 {lo}–{hi} 之间")
         return n
 
+    @staticmethod
+    def _num_range(value, lo: float, hi: float, name: str) -> float:
+        if isinstance(value, bool):
+            raise ValueError(f"{name} 需为数字")
+        try:
+            n = float(value)
+        except (TypeError, ValueError):
+            raise ValueError(f"{name} 需为数字")
+        if n < lo or n > hi:
+            raise ValueError(f"{name} 需在 {lo}–{hi} 之间")
+        return round(n, 2)
+
     def _norm_config(self, patch, base=None) -> dict:
         old = base if base is not None else self.config
         merged = {k: dict(v) for k, v in old.items()}
@@ -1536,6 +1718,10 @@ class Maintenance:
         cl["time"] = str(cl["time"])
         cl["keep_days"] = self._int_range(cl["keep_days"], 1, 3650, "保留天数")
         cl["trash_days"] = self._int_range(cl["trash_days"], 1, 365, "回收站保留天数")
+        cl["mode"] = str(cl.get("mode") or "recycle")
+        if cl["mode"] not in ("recycle", "delete"):
+            raise ValueError("cleanup.mode 需为 recycle 或 delete")
+        cl["max_gb"] = self._num_range(cl.get("max_gb", 0) or 0, 0, 1000000, "录像库容量上限")
 
         m = merged["migrate"]
         if not isinstance(m["enabled"], bool):
@@ -1550,13 +1736,16 @@ class Maintenance:
                 raise ValueError("迁移目标目录不存在")
             if not path_allowed(dest, self.cache_dir):
                 raise ValueError("迁移目标目录不在授权目录内")
+            if not dir_writable(dest):
+                raise ValueError("迁移目标目录没有读写权限，请选择飞牛授权的可写文件夹")
             root = getattr(self.app, "root", None)
-            if root:
-                rn = os.path.normcase(os.path.abspath(str(root)))
-                dn = os.path.normcase(os.path.abspath(str(dest)))
-                sep = os.sep
-                if dn == rn or dn.startswith(rn.rstrip(sep) + sep) or rn.startswith(dn.rstrip(sep) + sep):
-                    raise ValueError("目标目录不能与当前录像目录相同或互相嵌套")
+            if root and self.app._roots_overlap(root, dest):
+                raise ValueError("目标目录不能与当前录像目录相同或互相嵌套")
+            for ent in getattr(self.app, "linked_roots", []) or []:
+                if _norm_real(ent["path"]) == _norm_real(dest):
+                    continue
+                if self.app._roots_overlap(ent["path"], dest):
+                    raise ValueError("目标目录不能与已关联的录像目录互相嵌套")
             m["dest"] = str(dest)
         else:
             m["dest"] = ""
@@ -1564,7 +1753,21 @@ class Maintenance:
 
     def update_config(self, patch) -> dict:
         with self.lock:
-            self.config = self._norm_config(patch)
+            old = {k: dict(v) for k, v in self.config.items()}
+            new = self._norm_config(patch)
+            # 开启一个当天已过设定时间的任务时，从明天开始执行；
+            # 避免用户刚打开开关就被“当天补跑”逻辑立刻执行。
+            info = local_now_info()
+            today, hhmm = info["date"], info["time"]
+            for task in MT_TASKS:
+                if not new[task].get("enabled"):
+                    continue
+                o, n = old.get(task, {}), new[task]
+                enabled_now = not o.get("enabled")
+                time_changed = str(o.get("time", "")) != str(n.get("time", ""))
+                if (enabled_now or time_changed) and hhmm >= str(n.get("time", "00:00")):
+                    self.last_scheduled[task] = today
+            self.config = new
             self._save()
         return self.api_state()
 
@@ -1663,12 +1866,13 @@ class Maintenance:
         if task == "compress":
             cutoff = now - int(cfg["min_age_days"]) * 86400
             min_bytes = int(cfg["min_mb"]) * 1024 * 1024
+            active_cutoff = now - 120
             for seg in segs:
                 try:
                     st = os.stat(seg.path)
                 except OSError:
                     continue
-                if st.st_size < 1024 or seg.start > cutoff:
+                if st.st_size < 1024 or seg.start > cutoff or st.st_mtime > active_cutoff:
                     continue
                 if min_bytes > 0 and st.st_size < min_bytes:
                     continue
@@ -1677,9 +1881,10 @@ class Maintenance:
                 if rec and rec.get("size") == st.st_size and rec.get("mtime_ns") == st.st_mtime_ns:
                     continue
                 items.append({
-                    "path": seg.path, "rel": seg.sid, "name": os.path.basename(seg.path),
-                    "cam": seg.cam, "day": seg.day, "time": seg.rel, "start": seg.start,
-                    "size": st.st_size, "mtime_ns": st.st_mtime_ns,
+                    "path": seg.path, "rel": seg.sub, "sid": seg.sid,
+                    "name": os.path.basename(seg.path), "cam": seg.cam, "day": seg.day,
+                    "time": seg.rel, "start": seg.start, "size": st.st_size,
+                    "mtime_ns": st.st_mtime_ns, "scan_root": seg.root or str(root),
                 })
             items.sort(key=lambda x: x["start"])
             total = sum(i["size"] for i in items)
@@ -1691,26 +1896,79 @@ class Maintenance:
 
         elif task == "cleanup":
             cutoff = now - int(cfg["keep_days"]) * 86400
+            active_cutoff = now - 120
+            limit_bytes = int(round(float(cfg.get("max_gb") or 0) * 1024 ** 3))
+            pool: list[dict] = []
+            total_lib = 0
             for seg in segs:
-                if seg.start > cutoff:
-                    continue
                 try:
                     st = os.stat(seg.path)
                 except OSError:
                     continue
                 if st.st_size < 1024:
                     continue
-                items.append({
-                    "path": seg.path, "rel": seg.sid, "name": os.path.basename(seg.path),
-                    "cam": seg.cam, "day": seg.day, "time": seg.rel, "start": seg.start,
-                    "size": st.st_size, "mtime_ns": st.st_mtime_ns,
+                total_lib += st.st_size
+                if st.st_mtime > active_cutoff:
+                    continue
+                pool.append({
+                    "path": seg.path, "rel": seg.sub, "sid": seg.sid,
+                    "name": os.path.basename(seg.path), "cam": seg.cam, "day": seg.day,
+                    "time": seg.rel, "start": seg.start, "size": st.st_size,
+                    "mtime_ns": st.st_mtime_ns, "scan_root": seg.root or str(root),
+                    "age_hit": seg.start <= cutoff,
                 })
-            items.sort(key=lambda x: x["start"])
-            total = sum(i["size"] for i in items)
+            pool.sort(key=lambda x: (x["start"], x["path"]))
+            selected = [i for i in pool if i["age_hit"]]
+            picked_paths = {i["path"] for i in selected}
+            size_files = 0
+            remaining_bytes = total_lib - sum(i["size"] for i in selected)
+            if limit_bytes > 0:
+                for it in pool:
+                    if remaining_bytes <= limit_bytes:
+                        break
+                    if it["path"] in picked_paths:
+                        continue
+                    picked_paths.add(it["path"])
+                    selected.append(it)
+                    size_files += 1
+                    remaining_bytes -= it["size"]
+                remaining_bytes = max(0, remaining_bytes)
+            selected.sort(key=lambda x: x["start"])
+            for i in selected:
+                i.pop("age_hit", None)
+            items = selected
+            # 仅用于手动预览提示：统计尚未压缩且符合压缩条件的大文件，定时执行不会提醒
+            ccfg = self.config["compress"]
+            c_cutoff = now - int(ccfg["min_age_days"]) * 86400
+            c_min = int(ccfg["min_mb"]) * 1024 * 1024
+            hint_files = hint_bytes = 0
+            for seg in segs:
+                if seg.start > c_cutoff:
+                    continue
+                try:
+                    st = os.stat(seg.path)
+                except OSError:
+                    continue
+                if st.st_size < max(1024, c_min):
+                    continue
+                key = os.path.normcase(os.path.abspath(seg.path))
+                rec = self.compressed.get(key)
+                if rec and rec.get("size") == st.st_size and rec.get("mtime_ns") == st.st_mtime_ns:
+                    continue
+                hint_files += 1
+                hint_bytes += st.st_size
+            total = sum(i["size"] for i in selected)
             summary = {
-                "files": len(items), "bytes": total, "conflicts": 0,
+                "files": len(selected), "bytes": total, "conflicts": 0,
                 "keep_days": cfg["keep_days"], "trash_days": cfg["trash_days"],
-                "cutoff": cutoff, "recycle": str(root / RECYCLE_DIR),
+                "cutoff": cutoff, "mode": cfg.get("mode", "recycle"),
+                "max_gb": float(cfg.get("max_gb") or 0),
+                "total_bytes": total_lib, "remaining_bytes": remaining_bytes,
+                "age_files": sum(1 for i in selected if i["start"] <= cutoff),
+                "size_files": size_files,
+                "scheduled": bool(scheduled),
+                "compress_hint": {"files": hint_files, "bytes": hint_bytes},
+                "recycle": str(root / RECYCLE_DIR),
             }
 
         else:  # migrate
@@ -1722,24 +1980,42 @@ class Maintenance:
                 raise ValueError("迁移目标目录不存在")
             if not path_allowed(dest, self.cache_dir):
                 raise ValueError("迁移目标目录不在授权目录内")
-            rn = os.path.normcase(os.path.abspath(str(root)))
-            dn = os.path.normcase(os.path.abspath(str(dest)))
-            sep = os.sep
-            if dn == rn or dn.startswith(rn.rstrip(sep) + sep) or rn.startswith(dn.rstrip(sep) + sep):
+            if not dir_writable(dest):
+                raise ValueError("迁移目标目录没有读写权限，请选择飞牛授权的可写文件夹")
+            if self.app._roots_overlap(root, dest):
                 raise ValueError("目标目录不能与当前录像目录相同或互相嵌套")
+            dest_key = os.path.normcase(os.path.abspath(str(dest)))
+            for ent in self.app.linked_roots:
+                try:
+                    if os.path.normcase(os.path.abspath(str(ent["path"]))) == dest_key:
+                        continue  # 目标目录已是归档目录：继续把活动目录里的新文件归档进去
+                    if self.app._roots_overlap(ent["path"], dest):
+                        raise ValueError("目标目录与已关联的录像目录互相嵌套，不能迁移")
+                except (KeyError, TypeError):
+                    continue
+            active_cutoff = now - 120
+            skipped_recent = 0
+            root_key = os.path.normcase(os.path.abspath(str(root)))
             for seg in segs:
+                # 只迁移主（活动）目录里的文件；已关联的归档目录不再重复迁移
+                if os.path.normcase(os.path.abspath(seg.root or "")) != root_key:
+                    continue
                 try:
                     st = os.stat(seg.path)
                 except OSError:
                     continue
                 if st.st_size < 1024:
                     continue
+                if st.st_mtime > active_cutoff:
+                    skipped_recent += 1
+                    continue
                 cam = _safe_segment(seg.cam)
                 dst = dest / cam / seg.day / os.path.basename(seg.path)
                 items.append({
-                    "path": seg.path, "rel": seg.sid, "name": os.path.basename(seg.path),
-                    "cam": seg.cam, "day": seg.day, "time": seg.rel, "start": seg.start,
-                    "size": st.st_size, "mtime_ns": st.st_mtime_ns,
+                    "path": seg.path, "rel": seg.sub, "sid": seg.sid,
+                    "name": os.path.basename(seg.path), "cam": seg.cam, "day": seg.day,
+                    "time": seg.rel, "start": seg.start, "size": st.st_size,
+                    "mtime_ns": st.st_mtime_ns, "scan_root": seg.root or str(root),
                     "dest": str(dst), "dest_rel": f"{cam}/{seg.day}/{os.path.basename(seg.path)}",
                     "conflict": dst.exists(),
                 })
@@ -1750,6 +2026,7 @@ class Maintenance:
                 "files": len(items), "bytes": total, "conflicts": conflicts,
                 "dest": str(dest), "source": str(root),
                 "layout": "<摄像头>/<日期>/<原文件名>",
+                "skipped_recent": skipped_recent,
             }
 
         return {
@@ -1902,8 +2179,6 @@ class Maintenance:
         root = Path(plan["root"])
         params = plan["params"]
         items = plan["items"]
-        work = root / WORK_DIR
-        work.mkdir(parents=True, exist_ok=True)
         done = skipped = failed = saved = 0
         errors: list[str] = []
         status = "done"
@@ -1913,7 +2188,8 @@ class Maintenance:
                     status = "cancelled"
                     break
                 src = Path(item["path"])
-                if not _path_under(src, root) or not src.is_file():
+                scan_root = Path(item.get("scan_root") or plan["root"])
+                if not _path_under(src, scan_root) or not src.is_file():
                     skipped += 1
                     continue
                 try:
@@ -1924,11 +2200,12 @@ class Maintenance:
                 if st.st_size != item["size"]:
                     skipped += 1
                     continue
-                avail = free_bytes(root)
+                avail = free_bytes(src.parent)
                 if 0 <= avail < max(st.st_size, 64 * 1024 * 1024):
                     raise RuntimeError("磁盘剩余空间不足，无法创建压缩临时文件")
                 self._job_update(current=item["rel"])
-                tmp = work / f"compress-{os.getpid()}-{idx}-{uuid.uuid4().hex[:8]}.mp4"
+                # 临时文件放在源文件同目录，避免跨文件系统 os.replace 失败
+                tmp = src.parent / f".{src.name}.cam-viewer-compress-{os.getpid()}-{uuid.uuid4().hex[:6]}.part"
                 cmd = [
                     FFMPEG, "-hide_banner", "-v", "error", "-nostdin", "-y",
                     "-i", str(src), "-map", "0:v:0", "-map", "0:a:0?",
@@ -2002,12 +2279,9 @@ class Maintenance:
                     }
                 self._job_update(done=done + skipped + failed, saved_bytes=saved)
         finally:
-            try:
-                if work.is_dir() and not any(work.iterdir()):
-                    work.rmdir()
-            except OSError:
-                pass
+            pass
         self._rescan(root)
+        self._rescan_linked()
         summary = {"files": len(items), "bytes": sum(i["size"] for i in items),
                    "compressed": done, "skipped": skipped, "failed": failed,
                    "saved": saved, "errors": errors[:5]}
@@ -2020,6 +2294,44 @@ class Maintenance:
         root = Path(plan["root"])
         cfg = plan["params"]
         items = plan["items"]
+        mode = cfg.get("mode", "recycle")
+        status = "done"
+        errors: list[str] = []
+        if mode == "delete":
+            deleted = deleted_bytes = 0
+            for item in items:
+                if self.cancel_event.is_set():
+                    status = "cancelled"
+                    break
+                src = Path(item["path"])
+                scan_root = Path(item.get("scan_root") or root)
+                if not _path_under(src, scan_root) or not src.is_file():
+                    continue
+                self._job_update(current=item["rel"])
+                try:
+                    st = src.stat()
+                    src.unlink()
+                except OSError as exc:
+                    errors.append(f"{item['rel']}: {exc}")
+                    continue
+                key = os.path.normcase(os.path.abspath(str(src)))
+                with self.lock:
+                    self.compressed.pop(key, None)
+                deleted += 1
+                deleted_bytes += st.st_size
+                self._job_update(done=deleted, bytes_done=deleted_bytes)
+            for sr in self.app.scan_roots():
+                self._prune_empty_dirs(sr)
+            purged = self._purge_expired_trash(root, int(cfg.get("trash_days", 7)))
+            self._rescan(root)
+            self._rescan_linked()
+            summary = {"files": len(items), "bytes": deleted_bytes, "moved": 0,
+                       "deleted": deleted, "freed": deleted_bytes, "mode": "delete",
+                       "batch": "", "purged": purged, "errors": errors[:5]}
+            if errors and deleted == 0 and status == "done":
+                status = "failed"
+            return status, summary
+
         batch_id = time.strftime("%Y%m%d-%H%M%S")
         recycle_root = root / RECYCLE_DIR
         batch_dir = recycle_root / batch_id
@@ -2032,7 +2344,6 @@ class Maintenance:
                     "root": str(root), "status": "running", "ops": [],
                     "files": 0, "bytes": 0}
         ops = manifest["ops"]
-        status = "done"
         try:
             recycle_root.mkdir(parents=True, exist_ok=True)
             for item in items:
@@ -2040,30 +2351,41 @@ class Maintenance:
                     status = "cancelled"
                     break
                 src = Path(item["path"])
-                if not _path_under(src, root) or not src.is_file():
+                scan_root = Path(item.get("scan_root") or root)
+                if not _path_under(src, scan_root) or not src.is_file():
                     continue
                 rel_parts = [p for p in str(item["rel"]).split("/") if p and p not in (".", "..")]
                 if not rel_parts:
                     continue
-                dst = batch_dir.joinpath(*rel_parts)
+                if os.path.normcase(os.path.abspath(str(scan_root))) == \
+                        os.path.normcase(os.path.abspath(str(root))):
+                    tag = "main"
+                else:
+                    tag = "@" + hashlib.sha1(
+                        os.path.normcase(os.path.abspath(str(scan_root))).encode("utf-8")
+                    ).hexdigest()[:8]
+                dst = batch_dir / tag
+                dst = dst.joinpath(*rel_parts)
                 if not _path_under(dst, batch_dir):
                     continue
                 dst.parent.mkdir(parents=True, exist_ok=True)
                 try:
                     st = src.stat()
                     self._job_update(current=item["rel"])
-                    os.replace(src, dst)
-                except OSError:
                     try:
-                        shutil.move(str(src), str(dst))
+                        os.replace(src, dst)
                     except OSError:
-                        continue
-                ops.append({"rel": "/".join(rel_parts), "size": st.st_size,
+                        shutil.move(str(src), str(dst))
+                except OSError as exc:
+                    errors.append(f"{item['rel']}: {exc}")
+                    continue
+                ops.append({"rel": "/".join(rel_parts), "trash_rel": str(dst.relative_to(batch_dir)).replace("\\", "/"),
+                            "orig_path": str(src), "scan_root": str(scan_root), "size": st.st_size,
                             "mtime_ns": st.st_mtime_ns, "cam": item["cam"], "day": item["day"]})
                 manifest["files"] = len(ops)
                 manifest["bytes"] = sum(o["size"] for o in ops)
                 _atomic_json(batch_dir / "manifest.json", manifest)
-                self._prune_empty_dirs(root)
+                self._prune_empty_dirs(scan_root)
                 self._job_update(done=len(ops), bytes_done=manifest["bytes"])
             manifest["status"] = status
             manifest["finished"] = int(time.time())
@@ -2085,8 +2407,10 @@ class Maintenance:
             raise
         purged = self._purge_expired_trash(root, int(cfg.get("trash_days", 7)))
         self._rescan(root)
+        self._rescan_linked()
         summary = {"files": len(ops), "bytes": manifest["bytes"], "moved": len(ops),
-                   "batch": batch_id if ops else "", "purged": purged}
+                   "deleted": 0, "freed": 0, "mode": "recycle",
+                   "batch": batch_id if ops else "", "purged": purged, "errors": errors[:5]}
         return status, summary
 
     def _list_trash_batches(self, root: Path | None = None) -> list[dict]:
@@ -2131,7 +2455,10 @@ class Maintenance:
                 rel = op.get("rel") if isinstance(op, dict) else None
                 if not rel:
                     continue
-                original = root.joinpath(*[p for p in str(rel).split("/") if p and p not in (".", "..")])
+                if op.get("orig_path"):
+                    original = Path(op["orig_path"])
+                else:
+                    original = root.joinpath(*[p for p in str(rel).split("/") if p and p not in (".", "..")])
                 key = os.path.normcase(os.path.abspath(str(original)))
                 with self.lock:
                     self.compressed.pop(key, None)
@@ -2175,6 +2502,7 @@ class Maintenance:
 
     def _run_restore(self, batch_dir: Path, ops: list, job: dict):
         root = Path(self.app.root)
+        allowed_roots = self.app.scan_roots()
         recycle_manifest = batch_dir / "manifest.json"
         # 先确认所有原路径都空着，避免恢复一半覆盖新文件
         todo = []
@@ -2183,9 +2511,18 @@ class Maintenance:
             parts = [p for p in rel.split("/") if p and p not in (".", "..")]
             if not parts:
                 continue
-            src_trash = batch_dir.joinpath(*parts)
-            dst = root.joinpath(*parts)
-            if not _path_under(dst, root) or not src_trash.is_file():
+            trash_rel = str(op.get("trash_rel") or rel)
+            trash_parts = [p for p in trash_rel.split("/") if p and p not in (".", "..")]
+            src_trash = batch_dir.joinpath(*trash_parts)
+            if not src_trash.is_file():
+                # 兼容旧批次：文件直接按原相对路径放在批次目录下
+                alt = batch_dir.joinpath(*parts)
+                if alt.is_file():
+                    src_trash = alt
+                else:
+                    continue
+            dst = Path(op["orig_path"]) if op.get("orig_path") else root.joinpath(*parts)
+            if not any(_path_under(dst, sr) for sr in allowed_roots) or not path_allowed(dst, self.cache_dir):
                 continue
             if dst.exists():
                 raise RuntimeError(f"原位置已存在同名文件：{rel}")
@@ -2199,9 +2536,12 @@ class Maintenance:
             dst.parent.mkdir(parents=True, exist_ok=True)
             self._job_update(current=op.get("rel", ""))
             try:
-                os.replace(src_trash, dst)
-            except OSError:
-                shutil.move(str(src_trash), str(dst))
+                try:
+                    os.replace(src_trash, dst)
+                except OSError:
+                    shutil.move(str(src_trash), str(dst))
+            except OSError as exc:
+                raise RuntimeError(f"恢复失败：{op.get('rel', '')}：{exc}")
             remaining.remove((src_trash, dst, op))
             with self.lock:
                 self._job_update(done=i + 1, bytes_done=job.get("bytes_done", 0))
@@ -2221,6 +2561,7 @@ class Maintenance:
                  "bytes": sum(int(op.get("size") or 0) for _, _, op in remaining)}
             _atomic_json(recycle_manifest, m)
         self._rescan(root)
+        self._rescan_linked()
         return status, {"files": len(todo) - len(remaining), "bytes": 0,
                         "remaining": len(remaining)}
 
@@ -2273,14 +2614,22 @@ class Maintenance:
             raise RuntimeError("目标目录存在同名文件，请处理冲突后再试")
         if not _path_under(dest, dest) or not path_allowed(dest, self.cache_dir):
             raise RuntimeError("迁移目标目录不在授权目录内")
+        if not dir_writable(dest):
+            raise RuntimeError("迁移目标目录没有读写权限")
         avail = free_bytes(dest)
         total_bytes = sum(i["size"] for i in items)
         if 0 <= avail < total_bytes + 16 * 1024 * 1024:
             raise RuntimeError("目标目录剩余空间不足")
         run_id = time.strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:4]
         manifest_path = self._migration_dir() / f"{run_id}.json"
+        dest_key = os.path.normcase(os.path.abspath(str(dest)))
+        already_linked = any(
+            os.path.normcase(os.path.abspath(str(e.get("path") or ""))) == dest_key
+            for e in (self.app.linked_roots or [])
+        )
         manifest = {"id": run_id, "created": int(time.time()), "source_root": str(root),
-                    "dest_root": str(dest), "status": "running", "ops": [], "error": ""}
+                    "dest_root": str(dest), "status": "running", "ops": [], "error": "",
+                    "linked_created": not already_linked}
         ops = manifest["ops"]
         moved: list[dict] = []
         status = "done"
@@ -2333,15 +2682,28 @@ class Maintenance:
                     raise RuntimeError(f"删除源文件失败：{item['rel']}：{exc}")
                 self._job_update(done=idx + 1, bytes_done=base_done + st.st_size)
             self._prune_empty_dirs(root)
+            # 不切换当前主目录：摄像头继续往原目录写，新目录作为归档目录关联进来，
+            # 两个目录里同名顶层摄像头文件夹会合并到同一条时间轴。
+            if already_linked:
+                # 目标目录之前已经关联为归档目录，无需重复关联，只刷新索引
+                self._rescan(root)
+            else:
+                self.app.link_root(dest, wait=True)
+            manifest["linked"] = True
             manifest["status"] = "done"
             manifest["finished"] = int(time.time())
             _atomic_json(manifest_path, manifest)
             self._rewrite_compressed_prefix(root, dest)
-            self.app.set_root(dest, wait=True)
             return "done", {"files": len(ops), "bytes": sum(o["size"] for o in ops),
-                            "dest": str(dest), "run_id": run_id}
+                            "dest": str(dest), "run_id": run_id, "linked": True}
         except BaseException as exc:
             cancelled = isinstance(exc, _MaintCancelled) or self.cancel_event.is_set()
+            if manifest.get("linked") and manifest.get("linked_created", True):
+                try:
+                    self.app.unlink_root(dest, wait=True)
+                except Exception:
+                    pass
+                manifest["linked"] = False
             rb_errors = self._rollback_ops(moved, root)
             manifest["status"] = "rolled_back" if not rb_errors else "rollback_failed"
             manifest["error"] = "" if cancelled else (str(exc) or type(exc).__name__)
@@ -2437,7 +2799,18 @@ class Maintenance:
             manifest["status"] = "rolled_back"
             manifest["rollback_finished"] = int(time.time())
             _atomic_json(manifest_path, manifest)
-            if source_root.is_dir() and path_allowed(source_root, self.cache_dir):
+            cur_root = self.app.root
+            if cur_root and os.path.normcase(os.path.abspath(str(cur_root))) == \
+                    os.path.normcase(os.path.abspath(str(source_root))):
+                if manifest.get("linked_created", True):
+                    try:
+                        self.app.unlink_root(dest_root, wait=True)
+                    except ValueError:
+                        self._rescan(source_root)
+                else:
+                    # 目标目录在本轮迁移前就已关联，回滚文件时保留该归档关联
+                    self._rescan(source_root)
+            elif source_root.is_dir() and path_allowed(source_root, self.cache_dir):
                 self.app.set_root(source_root, wait=True)
             else:
                 self._rescan(dest_root)
@@ -2475,6 +2848,11 @@ class Maintenance:
         except Exception:
             pass
 
+    def _rescan_linked(self) -> None:
+        """刷新当前索引（Index 内部会同时扫描所有已关联目录）。"""
+        if self.app.root:
+            self._rescan(Path(self.app.root))
+
     def api_state(self) -> dict:
         root = self.app.root if self.app.root_allowed() else None
         with self.lock:
@@ -2500,7 +2878,9 @@ class Maintenance:
             "config": cfg, "running": running, "history": history,
             "trash": trash, "migrations": migrations,
             "compressed": compressed_info,
+            "linked_roots": self.app._active_linked_roots() if root else [],
             "now": int(time.time()),
+            "server_now": local_now_info(),
         }
 
 class Handler(BaseHTTPRequestHandler):
@@ -2606,6 +2986,10 @@ class Handler(BaseHTTPRequestHandler):
                 return self._api_mt_restore()
             if path == "/api/maintenance/rollback":
                 return self._api_mt_rollback()
+            if path == "/api/roots/link":
+                return self._api_root_link()
+            if path == "/api/roots/unlink":
+                return self._api_root_unlink()
             return self._err(404, "未知路径")
         except (BrokenPipeError, ConnectionResetError):
             self.close_connection = True
@@ -2803,9 +3187,11 @@ class Handler(BaseHTTPRequestHandler):
                 "skipped": 0, "scan_seconds": 0, "first": None, "last": None,
             },
             "recent": st["recent"],
+            "linked_roots": st["linked_roots"],
             "cache": enc.cache_stats(),
             "encoder": enc.info(),
             "now": int(time.time()),
+            "server_now": local_now_info(),
         })
 
     def _api_set_encoder(self):
@@ -2837,12 +3223,16 @@ class Handler(BaseHTTPRequestHandler):
 
     # -- 目录浏览 ---------------------------------------------------------
     def _api_fs_drives(self, q):
-        self._json(list_drives())
+        drives = list_drives()
+        for d in drives:
+            d["writable"] = dir_writable(d["path"])
+        self._json(drives)
 
     def _api_fs_list(self, q):
         raw = q.get("path", "")
         if not raw:
-            return self._json({"path": "", "parent": None, "dirs": [], "root": True})
+            return self._json({"path": "", "parent": None, "dirs": [], "root": True,
+                               "current_writable": False})
         p = Path(os.path.normpath(raw))
         if configured_roots() and not path_allowed(p, self.app.cache_dir):
             return self._err(403, "只能选择飞牛「授权目录」中的文件夹，请从上方「授权目录」进入")
@@ -2855,7 +3245,8 @@ class Handler(BaseHTTPRequestHandler):
         parent = parent_of(p)
         if parent and configured_roots() and not path_allowed(parent, self.app.cache_dir):
             parent = None
-        self._json({"path": str(p), "parent": parent, "dirs": dirs, "root": False})
+        self._json({"path": str(p), "parent": parent, "dirs": dirs, "root": False,
+                    "current_writable": dir_writable(p)})
 
     def _api_open(self, q):
         """切换录像目录，扫描在后台跑，前端轮询 /api/scan。"""
@@ -2954,6 +3345,36 @@ class Handler(BaseHTTPRequestHandler):
             data = self._read_json_body()
             run_id = str(data.get("id") or "")
             self._json(self.app.maintenance.rollback_migration(run_id))
+        except Exception as exc:
+            return self._mt_fail(exc)
+
+    # -- 关联目录（把多个文件夹合并成同一个摄像头时间轴）-------------------
+    def _api_root_link(self):
+        if self.app.maintenance.running:
+            return self._err(409, "录像维护任务执行中，请稍候再调整关联目录")
+        try:
+            data = self._read_json_body()
+            path = str(data.get("path") or "").strip()
+            camera = str(data.get("camera") or "").strip()
+            if not path:
+                raise ValueError("缺少目录路径")
+            if configured_roots() and not path_allowed(path, self.app.cache_dir):
+                raise PermissionError("只能关联飞牛「授权目录」中的文件夹")
+            st = self.app.link_root(path, camera=camera, wait=True)
+            self._json({"ok": True, "status": st})
+        except Exception as exc:
+            return self._mt_fail(exc)
+
+    def _api_root_unlink(self):
+        if self.app.maintenance.running:
+            return self._err(409, "录像维护任务执行中，请稍候再调整关联目录")
+        try:
+            data = self._read_json_body()
+            path = str(data.get("path") or "").strip()
+            if not path:
+                raise ValueError("缺少目录路径")
+            st = self.app.unlink_root(path, wait=True)
+            self._json({"ok": True, "status": st})
         except Exception as exc:
             return self._mt_fail(exc)
 
@@ -3061,8 +3482,14 @@ class Handler(BaseHTTPRequestHandler):
             want = 0.0
         left = max(0.3, seg.dur - ss)
         dur = min(left, want) if want > 0 else left
+        height = None
+        try:
+            if q.get("h"):
+                height = max(180, min(1080, int(float(q["h"]))))
+        except (TypeError, ValueError):
+            height = None
 
-        proc, first, _used_hw = self.app.encoder.open_stream(seg.path, ss, dur)
+        proc, first, _used_hw = self.app.encoder.open_stream(seg.path, ss, dur, height=height)
         if proc is None:
             return self._err(500, "转码失败：解码器没有输出")
 
@@ -3096,8 +3523,8 @@ class Handler(BaseHTTPRequestHandler):
                 proc.wait(timeout=5)
             except subprocess.TimeoutExpired:
                 pass
-            if sent > 8192:
-                self.app.encoder.schedule_cache(seg)   # 播过的顺手转好，下次秒开
+            if sent > 8192 and height is None:
+                self.app.encoder.schedule_cache(seg)   # 默认清晰度播过的顺手转好，下次秒开
 
     def _api_export(self, q):
         day = q.get("date", "")

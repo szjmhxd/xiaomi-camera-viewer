@@ -8,7 +8,7 @@ import sys
 import tempfile
 import time
 import unittest
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from unittest import mock
 
@@ -34,6 +34,10 @@ class MaintenanceTest(unittest.TestCase):
         self.old1.write_bytes(b"a" * 4096)
         self.old2.write_bytes(b"b" * 5000)
         self.recent.write_bytes(b"c" * 2048)
+        # 模拟真实录像的写入时间：旧录像 mtime 随录像时间，最近一小时的录像也已有 1 小时未改动
+        os.utime(self.old1, (1700000000, 1700000000))
+        os.utime(self.old2, (1700000100, 1700000100))
+        os.utime(self.recent, (now - 3600, now - 3600))
         self._env = mock.patch.dict(
             os.environ,
             {"CAM_ALLOWED_ROOTS": f"{self.root}{os.pathsep}{self.dest}"},
@@ -126,12 +130,25 @@ class MaintenanceTest(unittest.TestCase):
         self.mt.start_run("migrate", plan["id"])
         self.wait_idle()
         self.assertEqual(self.mt.history[0]["status"], "done")
-        self.assertEqual(Path(self.app.root), self.dest)
+        # 原目录保持为活动目录，目标目录作为归档目录关联进来
+        self.assertEqual(Path(self.app.root), self.root)
+        linked = [x["path"] for x in self.app.status()["linked_roots"]]
+        self.assertEqual(linked, [str(self.dest)])
         self.assertEqual(self.app.index.stats()["files"], 3)
         self.assertEqual(list(self.root.rglob("*.mp4")), [])
         old1_dst = self.dest / "客厅" / "2023-11-15" / self.old1.name
         self.assertTrue(old1_dst.is_file())
         self.assertEqual(old1_dst.read_bytes(), b"a" * 4096)
+        # 摄像头继续往原目录写的新文件，能和归档目录里的旧文件合并到同一摄像头时间轴
+        (self.root / "客厅").mkdir(parents=True, exist_ok=True)
+        live_new = self.root / "客厅" / f"2M0S_{int(time.time()) - 600}.mp4"
+        live_new.write_bytes(b"n" * 2048)
+        os.utime(live_new, (time.time() - 600, time.time() - 600))
+        self.app.set_root(self.root, wait=True)
+        cams = self.app.index.stats()["cameras"]
+        self.assertIn("客厅", cams)
+        day_segments = self.app.index.day_segments("2023-11-15")
+        self.assertEqual(len([s for s in day_segments if s.cam == "客厅"]), 1)
         st = self.mt.api_state()
         rec = st["migrations"][0]
         self.assertTrue(rec["can_rollback"])
@@ -139,6 +156,7 @@ class MaintenanceTest(unittest.TestCase):
         self.wait_idle()
         self.assertEqual(self.mt.history[0]["status"], "done")
         self.assertEqual(Path(self.app.root), self.root)
+        self.assertEqual(self.app.status()["linked_roots"], [])
         self.assertTrue(self.old1.exists())
         self.assertTrue(self.old2.exists())
         self.assertTrue(self.recent.exists())
@@ -167,8 +185,10 @@ class MaintenanceTest(unittest.TestCase):
 
     def test_scheduler_runs_once_per_day_after_time(self):
         self.mt.update_config({"cleanup": {"enabled": True, "time": "03:00"}})
-        due = datetime(2026, 12, 24, 3, 5).timestamp()
-        early = datetime(2026, 12, 24, 2, 55).timestamp()
+        # 用明天验证定时：今天开启时若已过设定时间，不应被当天补跑立刻执行
+        day = datetime.now().date() + timedelta(days=1)
+        due = datetime(day.year, day.month, day.day, 3, 5).timestamp()
+        early = datetime(day.year, day.month, day.day, 2, 55).timestamp()
         self.assertIsNone(self.mt.tick(early))
         self.assertEqual(self.mt.tick(due), "cleanup")
         self.wait_idle()
@@ -177,6 +197,16 @@ class MaintenanceTest(unittest.TestCase):
         # 同一天再次 tick 不应重复执行
         self.assertIsNone(self.mt.tick(due + 60))
         self.assertTrue(self.recent.exists())
+
+    def test_enabling_after_scheduled_time_skips_today(self):
+        now = datetime.now()
+        early = (now - timedelta(minutes=1)).strftime("%H:%M")
+        if early == "00:00":  # 刚过零点时避免跨日歧义
+            self.skipTest("零点附近跳过")
+        self.mt.update_config({"cleanup": {"enabled": True, "time": early}})
+        self.assertEqual(self.mt.last_scheduled.get("cleanup"), now.strftime("%Y-%m-%d"))
+        self.assertIsNone(self.mt.tick(now.timestamp() + 30))
+        self.assertIsNone(self.mt.running)
 
     def test_stopped_toggle_does_not_run_when_disabled(self):
         due = datetime(2026, 12, 24, 5, 0).timestamp()
@@ -233,6 +263,116 @@ class MaintenanceTest(unittest.TestCase):
         self.assertEqual(self.mt.api_state()["migrations"][0]["status"], "rolled_back")
         self.assertEqual(self.app.index.stats()["files"], 3)
 
+    def test_cleanup_delete_mode_removes_without_trash(self):
+        self.mt.update_config({"cleanup": {"keep_days": 30, "mode": "delete"}})
+        plan = self.mt.preview("cleanup")
+        self.assertEqual(plan["summary"]["mode"], "delete")
+        self.assertEqual(plan["summary"]["files"], 2)
+        self.mt.start_run("cleanup", plan["id"])
+        self.wait_idle()
+        hist = self.mt.history[0]
+        self.assertEqual(hist["status"], "done")
+        self.assertEqual(hist["summary"]["deleted"], 2)
+        self.assertEqual(hist["summary"]["moved"], 0)
+        self.assertEqual(hist["summary"]["freed"], 9096)
+        self.assertFalse(self.old1.exists())
+        self.assertFalse(self.old2.exists())
+        self.assertTrue(self.recent.exists())
+        self.assertEqual(self.mt.api_state()["trash"]["batches"], [])
+        self.assertEqual(self.app.index.stats()["files"], 1)
+
+    def test_cleanup_capacity_limit_removes_oldest_until_under_limit(self):
+        big = self.root / "客厅" / "2M0S_1600000000.mp4"
+        with open(big, "wb") as f:
+            f.truncate(12 * 1024 * 1024)      # 稀疏文件，仅占逻辑大小
+        os.utime(big, (1600000000, 1600000000))
+        self.app.set_root(self.root, wait=True)
+        # 保留天数设得很大（年龄规则不选中任何文件），仅靠容量上限触发
+        self.mt.update_config({"cleanup": {"keep_days": 3650, "max_gb": 0.01, "mode": "delete"}})
+        plan = self.mt.preview("cleanup")
+        s = plan["summary"]
+        self.assertEqual(s["files"], 1)
+        self.assertEqual(s["age_files"], 0)
+        self.assertEqual(s["size_files"], 1)
+        self.assertEqual(s["bytes"], 12 * 1024 * 1024)
+        self.assertLessEqual(s["remaining_bytes"], s["max_gb"] * 1024 ** 3)
+        self.assertEqual([i["name"] for i in plan["items"]], [big.name])
+        self.mt.start_run("cleanup", plan["id"])
+        self.wait_idle()
+        self.assertFalse(big.exists())
+        self.assertTrue(self.old1.exists())
+        self.assertTrue(self.recent.exists())
+
+    def test_linked_root_merges_camera_timeline_and_overrides_camera(self):
+        archive = self.dest / "客厅" / "2023-11-15"
+        archive.mkdir(parents=True)
+        old = archive / "2M0S_1700000200.mp4"
+        old.write_bytes(b"x" * 2048)
+        os.utime(old, (1700000200, 1700000200))
+        before = len(self.app.index.day_segments("2023-11-15"))
+        root_cam_count = len([s for s in self.app.index.day_segments("2023-11-15") if s.cam == "客厅"])
+        self.app.link_root(self.dest, wait=True)
+        segs = [s for s in self.app.index.day_segments("2023-11-15") if s.cam == "客厅"]
+        # 主目录已有的“客厅”片段 + 关联目录里的“客厅”片段合并到同一条摄像头时间轴
+        self.assertEqual(len(segs), root_cam_count + 1)
+        self.assertEqual(len(self.app.index.day_segments("2023-11-15")), before + 1)
+        self.assertIn(str(self.dest), [x["path"] for x in self.app.status()["linked_roots"]])
+        self.app.link_root(self.dest, camera="书房", wait=True)
+        segs = self.app.index.day_segments("2023-11-15")
+        self.assertTrue(any(s.cam == "书房" and s.path == str(old) for s in segs))
+        self.assertEqual(len([s for s in segs if s.cam == "客厅"]), root_cam_count)
+        self.app.unlink_root(self.dest, wait=True)
+        self.assertEqual(self.app.status()["linked_roots"], [])
+        self.assertEqual(len(self.app.index.day_segments("2023-11-15")), before)
+
+    def test_link_root_rejects_nested_or_unwritable_folder(self):
+        with self.assertRaises(ValueError):
+            self.app.link_root(self.root / "客厅", wait=True)
+        other = self.base / "readonly"
+        other.mkdir()
+        old_env = os.environ.get("CAM_ALLOWED_ROOTS", "")
+        os.environ["CAM_ALLOWED_ROOTS"] = old_env + os.pathsep + str(other)
+        try:
+            with mock.patch.object(server, "dir_writable", return_value=False):
+                with self.assertRaises(PermissionError):
+                    self.app.link_root(other, wait=True)
+            with mock.patch.object(server, "dir_writable", return_value=False):
+                with self.assertRaises(ValueError):
+                    self.mt.update_config({"migrate": {"dest": str(other)}})
+        finally:
+            os.environ["CAM_ALLOWED_ROOTS"] = old_env
+
+    def test_migration_can_repeat_into_already_linked_archive(self):
+        self.mt.update_config({"migrate": {"dest": str(self.dest)}})
+        plan = self.mt.preview("migrate")
+        self.mt.start_run("migrate", plan["id"])
+        self.wait_idle()
+        self.assertEqual(self.mt.history[0]["status"], "done")
+        # 摄像头继续往活动目录写入新录像（迁移后空的摄像头目录可能已被清理）
+        (self.root / "客厅").mkdir(parents=True, exist_ok=True)
+        newer = self.root / "客厅" / "2M0S_1700000300.mp4"
+        newer.write_bytes(b"d" * 3072)
+        os.utime(newer, (1700000300, 1700000300))
+        self.app.set_root(self.root, wait=True)
+        # 第二次迁移应继续归档到同一个已关联的目标目录，而不是被“已关联”拦截
+        plan2 = self.mt.preview("migrate")
+        self.assertEqual(plan2["summary"]["files"], 1)
+        self.assertEqual(plan2["summary"]["conflicts"], 0)
+        self.mt.start_run("migrate", plan2["id"])
+        self.wait_idle()
+        self.assertEqual(self.mt.history[0]["status"], "done")
+        self.assertEqual(len(self.app.status()["linked_roots"]), 1)
+        self.assertTrue((self.dest / "客厅" / "2023-11-15" / newer.name).is_file())
+        self.assertEqual(self.app.index.stats()["files"], 4)
+        # 回滚第二次迁移只把新文件搬回活动目录，不应解除已有的归档关联
+        run2 = self.mt.api_state()["migrations"][0]["id"]
+        self.mt.rollback_migration(run2)
+        self.wait_idle()
+        self.assertEqual(self.mt.history[0]["status"], "done")
+        self.assertTrue(newer.is_file())
+        self.assertEqual(len(self.app.status()["linked_roots"]), 1)
+        self.assertEqual(self.app.index.stats()["files"], 4)
+
     @unittest.skipUnless(server.FFMPEG, "需要 ffmpeg 才能测试压缩")
     def test_compress_preview_run_and_skip_second_time(self):
         video = self.root / "客厅" / "2M0S_1700000000.mp4"
@@ -244,6 +384,8 @@ class MaintenanceTest(unittest.TestCase):
             "-pix_fmt", "yuv420p", str(video),
         ], check=True)
         old_size = video.stat().st_size
+        past = 1700000000
+        os.utime(video, (past, past))
         old_mtime = video.stat().st_mtime_ns
         self.mt.update_config({"compress": {
             "min_age_days": 1, "min_mb": 1, "height": 360, "crf": 30, "fps": 15,

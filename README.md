@@ -118,10 +118,10 @@ docker compose up -d
 镜像由 GitHub Actions 构建（amd64 + arm64），推 tag 或改主分支都会触发。**首次构建完成后，需要到 GitHub 仓库的 Packages 页面把镜像可见性改成 public**，否则 NAS 拉取会返回 401。不想用现成镜像就本地构建：
 
 ```bash
-docker build -t xiaomi-camera-viewer:2.0.0 .
+docker build -t xiaomi-camera-viewer:2.1.0 .
 ```
 
-然后把 compose 里的 `image:` 换成 `xiaomi-camera-viewer:2.0.0`，或改成 `build: .`。
+然后把 compose 里的 `image:` 换成 `xiaomi-camera-viewer:2.1.0`，或改成 `build: .`。
 
 ### 国内拉取镜像（ghcr.io 被重置）
 
@@ -141,12 +141,12 @@ curl -sI https://ghcr.m.daocloud.io/v2/ | head -1
 
 ```bash
 # 1) 拉
-docker pull ghcr.1ms.run/szjmhxd/xiaomi-camera-viewer:2.0.0
-#    或 docker pull ghcr.nju.edu.cn/szjmhxd/xiaomi-camera-viewer:2.0.0
+docker pull ghcr.1ms.run/szjmhxd/xiaomi-camera-viewer:2.1.0
+#    或 docker pull ghcr.nju.edu.cn/szjmhxd/xiaomi-camera-viewer:2.1.0
 
 # 2) 打回原名（关键，否则 compose 认不到）
-docker tag ghcr.1ms.run/szjmhxd/xiaomi-camera-viewer:2.0.0 \
-           ghcr.io/szjmhxd/xiaomi-camera-viewer:2.0.0
+docker tag ghcr.1ms.run/szjmhxd/xiaomi-camera-viewer:2.1.0 \
+           ghcr.io/szjmhxd/xiaomi-camera-viewer:2.1.0
 
 # 3) 直接起，本地已有镜像就不会再去拉
 docker compose up -d
@@ -170,7 +170,7 @@ docker compose up -d
 - **从 1.5.x 升级**：升级时会自动清理旧版遗留的 Docker 容器（`docker rm -f xiaomi-cam-viewer`），避免旧容器继续占用 18765 端口；缓存与授权目录沿用，不需要重新配置。
 - **安装 / 启用不再卡住**：原生启动只做环境检查与拉起 `python3 server.py`，没有镜像下载，几秒内完成启动。
 - **统一网关访问，不开放端口**：桌面图标通过飞牛统一网关 `/app/cam-viewer` 转发到 `target/app.sock`，不再声明 `service_port`，也不依赖 18765 端口；在浏览器里直接访问 NAS 地址下的 `/app/cam-viewer/` 同样会先经过 NAS 登录校验。独立运行（直接 `python server.py`）仍保留 TCP 监听方式，方便本机开发与 Docker 使用。通过飞牛统一网关访问时，界面会显示「已通过飞牛统一网关运行」，不会再误提示「当前仅本机可访问，启动时不要加 `--host 127.0.0.1`」。
-- **缓存与日志**写在应用数据目录 `@appdata/cam-viewer`（`cache/`、`app.log`），上限 15 GB，升级应用不会丢。卸载只删应用本体，录像与缓存保留。
+- **缓存与日志**写在应用数据目录 `@appdata/cam-viewer`（`cache/`、`app.log`），上限 15 GB，升级应用不会丢。运行日志同时写入 `cache/logs/cam-viewer.log`（单文件 2 MB、轮转保留 3 份），可在「设置与日志」中查看与导出脱敏日志。卸载只删应用本体，录像与缓存保留。
 - **核显解码 + 转码**：原生进程配合飞牛内置 ffmpeg，带 Intel 核显的机器（如 i3-8100T 的 UHD 630）在顶栏「视频转码」里选「自动」或硬件项即可使用硬件解码 + 编码，失败自动回退 CPU；需要时可用 `CAM_FFMPEG` / `CAM_FFPROBE` 指定自定义 ffmpeg。
 
 ### 工程结构
@@ -195,9 +195,9 @@ docker compose up -d
 ### 打包（零依赖 Node，不需要 fnpack）
 
 ```bash
-node scripts/build-fpk.mjs                 # 默认 platform=all → dist/cam-viewer_2.0.0.fpk，并生成 dist/fnpack-src/
+node scripts/build-fpk.mjs                 # 默认 platform=all → dist/cam-viewer_2.1.0.fpk，并生成 dist/fnpack-src/
 node scripts/build-fpk.mjs --platform both # 同时产出 x86 / arm 两个包
-node scripts/build-fpk.mjs --version 2.0.0
+node scripts/build-fpk.mjs --version 2.1.0
 # 兼容入口（内部同样调用 Node 脚本）：./fnos/build.sh
 ```
 
@@ -277,6 +277,7 @@ b88880054a3f/2026102516/20M13S_1792916413.mp4
 - **录像定时清理与回收站（默认关闭，按摄像头独立）**：只清理当前摄像头的录像。支持「保留录像天数」和「当前摄像头录像库容量上限（GB）」两条触发规则，**满足任意一条就执行**：先选中超过保留天数的片段，如果当前摄像头录像总大小仍超过上限，再按最旧优先补足清理量（上限为 0 表示不限容量）。清理方式可选**移入回收目录**（当前录像目录下的 `.cam-viewer-recycle/<批次>/`，可在维护面板按批次恢复）或**彻底删除**（立即释放空间、不可恢复，需二次确认）。选择移入回收目录时还会显示回收站规则：**回收站保留天数 + 回收站容量上限（GB）**，同样满足任意一条即按最旧批次优先彻底清除，彻底清除前都可按批次恢复，回收站列表与清除范围也按摄像头隔离。设置界面按「执行时间 / 清理方式」「保留录像天数 / 录像库容量上限」两列分组，每组下方直接标注规则。执行前先预览清单再确认；手动清理时如果录像体积较大且尚未压缩，会提示先考虑定时压缩；定时触发的清理不会弹出压缩提示。
 - **目录迁移、关联目录与回滚（按摄像头独立，自定义模板与按小时合并）**：把当前摄像头在活动目录里的录像归档到新目录。默认目录模板 `{camera}/{date_us}`（每天一个文件夹）、文件名模板 `{date_us}_{time}`（即 `yyyy_mm_dd_hh_mm_ss`），均可在「目录迁移」里自定义，支持变量 `{camera}`、`{date}`、`{date_us}`、`{time}`、`{hour}`、`{minute}`、`{second}`、`{orig}`、`{start}`；也可以选择**按小时合并**，同一小时内的多个片段优先用无损 concat 合并成一个文件（失败回退重编码），合并后在时间轴上仍按连续录像回放。逐文件复制并校验 SHA-256，合并前后核对源文件大小与 mtime，发现源文件被摄像头继续写入或被其他任务修改、目标同名冲突等情况会中止并自动回滚已合并文件与已压缩记录；迁移期间会跳过最近 2 分钟内仍在写入的文件，避免耽误摄像头实时写入。迁移完成后**原目录继续作为活动目录**，摄像头后续仍写入旧目录的新录像不会丢；新目录作为「归档关联目录」自动加入扫描，同一摄像头的旧归档与新录像会合并到同一条时间轴（目标位于查看目录内时固定归属当前摄像头，不会多出一个新摄像头）。迁移会汇总所有活动目录里的当前摄像头文件；目标目录需是**已授权且可写**的目录，文件夹选择器支持「新建文件夹」；**嵌套校验针对实际摄像头文件夹**——目标目录不能与当前摄像头实际录像的文件夹（如 `xiaomi_camera_videos`、`摄像01`、`关联测试`）相同或互相嵌套，但可以与查看录像总目录下的这些摄像头文件夹同级（例如查看目录 `/vol4/@team/camera`、目标 `/vol4/@team/camera/北辰` 可以正常保存），也不能就是主/附加活动录像目录本身。已完成的迁移可在「迁移记录」里手动回滚，失败或取消会自动回滚。
 - **「目录与摄像头」独立设置界面（两步设置）**：点顶栏的摄像头图标（或维护面板里的「打开目录与摄像头设置」）打开。**第 ① 步选择要查看的录像目录**：可点「更换主目录」重新选择整个软件当前使用的录像主目录（例如从单个摄像头目录改到 cameras 总目录），也可用「添加活动目录」同时添加多个活动目录（支持添加某个摄像头子文件夹、支持嵌套在查看目录内、可只读），或移除附加目录；只有一个有录像的目录时默认按单摄像头用户处理。**第 ② 步确认文件夹属于哪个摄像头**：只列出上面目录里实际含录像的文件夹及其片段数量、大小、天数与自动识别名称；逐行填写或选择「归入摄像头」，**把多个文件夹填成同一个摄像头名称就会合并为同一个摄像头**（填「关联测试」示例：`摄像01` 与 `关联测试` 都填 `摄像01`），合并预览实时显示每个摄像头包含几个文件夹。单个摄像头目录下全是日期/小时子文件夹（如 `2026120622`、`2026120623`）时，会整体算作一个摄像头，不再把每个日期文件夹当成独立摄像头；仅一个文件夹直接放录像时也用文件夹名作为摄像头名。留空表示恢复自动识别；保存后立即重新扫描，时间轴、多画面回放、迁移归档与清理都按新归属生效。
+- **设置与日志（配置备份 / 重置 / 脱敏日志）**：点顶栏齿轮图标（手机端在侧栏底部「设置与日志」）打开。**配置导出 / 导入**：把录像目录、活动目录、摄像头归属、转码方式与按摄像头的录像维护配置导出为 JSON；导入前会二次确认，覆盖当前配置但不删除磁盘录像、播放缓存、日志与维护历史，无效或未授权路径会被跳过并给出提示，不可用编码器自动降级为「自动」。**配置重置**：恢复默认设置（清空录像目录、活动目录、摄像头绑定，转码恢复自动，维护任务恢复默认关闭），同样保留录像文件、缓存、日志与维护历史。**运行日志**：记录服务启停、扫描、配置变更、维护任务与接口错误，日志自动轮转（单文件 2 MB、保留 3 份），可在界面刷新查看并导出用于排障分析；**界面查看与导出日志都会自动脱敏**，隐藏目录路径、用户名、主机名、IP/MAC、邮箱、摄像头名称与令牌等敏感信息。
 
 ## 实测数据
 
@@ -365,6 +366,11 @@ macOS    ~/Library/Caches/XiaomiCamViewer
 | `POST /api/maintenance/cancel` | 取消当前维护任务（进行中的压缩 / 迁移会清理临时文件或自动回滚） |
 | `POST /api/maintenance/restore` | 按批次从回收目录恢复（`{"batch":"..."}`） |
 | `POST /api/maintenance/rollback` | 回滚已完成的目录迁移（`{"id":"迁移编号"}`） |
+| `GET /api/config/export` | 导出当前配置（JSON 文件下载，不含录像、缓存、日志与维护历史） |
+| `POST /api/config/import` | 导入配置并应用（请求体上限 1 MB；扫描或维护任务运行中返回 409，跳过无效路径并返回 `warnings`） |
+| `POST /api/config/reset` | 重置为默认配置（请求体需 `{"confirm":true}`；保留录像、缓存、日志与维护历史） |
+| `GET /api/logs?limit=200` | 最近的运行日志（已脱敏，`limit` 范围 20–1000） |
+| `GET /api/logs/export` | 导出脱敏日志文本文件（最多约 2000 行 / 512 KB）用于排障分析 |
 
 `id` 是片段相对根目录的路径，需要 URL 编码。
 

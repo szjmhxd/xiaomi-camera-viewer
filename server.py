@@ -4,8 +4,8 @@
 Xiaomi Camera Viewer
 ====================
 
-把米家摄像头导出的碎片录像（每分钟一个 mp4）整合成一台可按时间轴回放的
-监控台：选日期、拖时间轴、跨片段连播。
+把摄像头导出的碎片录像（每分钟一个 mp4；已实测小米摄像头，其他品牌目录结构与
+命名规则相同理论上同样适用）整合成一台可按时间轴回放的监控台：选日期、拖时间轴、跨片段连播。
 
     python server.py --root "J:/xiaomi_camera_videos"
 
@@ -4853,7 +4853,7 @@ class Handler(BaseHTTPRequestHandler):
 def build_parser():
     p = argparse.ArgumentParser(
         prog="xiaomi-camera-viewer",
-        description="把米家摄像头碎片录像整合成可拖时间轴回放的监控台",
+        description="把摄像头碎片录像整合成可拖时间轴回放的监控台（已实测小米摄像头，同目录结构与命名规则的其他品牌理论适用）",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter)
     p.add_argument("--root", default=None,
                    help="录像根目录；不填则启动后在网页里选择（会记住上次选的）")

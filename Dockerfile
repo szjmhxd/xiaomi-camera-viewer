@@ -7,7 +7,7 @@
 FROM python:3.12-slim
 
 LABEL org.opencontainers.image.title="xiaomi-camera-viewer" \
-      org.opencontainers.image.description="把米家摄像头的碎片录像整合成可按时间轴回放的监控台" \
+      org.opencontainers.image.description="把摄像头导出的碎片录像整合成可按时间轴回放的监控台（已实测小米摄像头，同目录结构与命名规则的其他品牌理论适用）" \
       org.opencontainers.image.source="https://github.com/szjmhxd/xiaomi-camera-viewer" \
       org.opencontainers.image.licenses="MIT"
 

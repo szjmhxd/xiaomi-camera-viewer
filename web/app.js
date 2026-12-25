@@ -1559,7 +1559,7 @@
     el.fsOk.textContent = "确认中…";
     el.fsOk.disabled = true;
     try {
-      if (mode === "dest" || mode === "link") {
+      if (mode === "dest" || mode === "link" || (mode === "root" && onPick)) {
         closeFolderPicker();
         if (onPick) await onPick(path);
         return;
@@ -2988,14 +2988,18 @@
       return `<div class="cam-root-item">
         <div class="cam-root-main">
           <div class="cam-path"><span>${esc(r.path)}</span><span class="cam-tag${linked ? "" : " muted"}">${linked ? "关联目录" : "活动目录"}</span></div>
-          <div class="cam-meta">${linked ? "会同时扫描；可在下方把它的文件夹归到任意摄像头" : "摄像头当前写入的主目录"}</div>
+          <div class="cam-meta">${linked ? "会同时扫描；可在第 ② 步把它里面的文件夹归到任意摄像头" : "整个软件当前使用的录像目录；要换一个目录来查看，点右侧「更换活动目录」"}</div>
         </div>
-        ${linked ? `<button class="pill" type="button" data-cam-unlink="${esc(r.path)}">移除关联</button>` : ""}
+        ${linked
+          ? `<button class="pill" type="button" data-cam-unlink="${esc(r.path)}">移除关联</button>`
+          : `<button class="pill" type="button" data-cam-change-root="1">更换活动目录</button>`}
       </div>`;
     }).join("") : `<div class="cam-empty">还没有可用的录像目录</div>`;
     el.camRoots.querySelectorAll("[data-cam-unlink]").forEach((btn) => {
       btn.onclick = () => camUnlinkRoot(btn.dataset.camUnlink);
     });
+    const chRoot = el.camRoots.querySelector("[data-cam-change-root]");
+    if (chRoot) chRoot.onclick = camChangeRoot;
 
     const folders = data.folders || [];
     if (!folders.length) {
@@ -3008,9 +3012,10 @@
           <div class="cam-folder-main">
             <div class="cam-path">
               <span>${esc(f.path)}</span>
+              ${f.single_camera_root ? `<span class="cam-tag muted">整个目录</span>` : ""}
               ${f.bound ? `<span class="cam-tag">已手动确认</span>` : `<span class="cam-tag muted">待确认</span>`}
             </div>
-            <div class="cam-meta">${f.files} 个片段 · ${humanSize(f.bytes || 0)} · ${f.days} 天 · 自动识别：${esc(f.detected)}</div>
+            <div class="cam-meta">${f.files} 个片段 · ${humanSize(f.bytes || 0)} · ${f.days} 天 · 自动识别：${esc(f.detected)}${f.single_camera_root ? " · 目录内的日期/小时子文件夹自动归为同一摄像头" : ""}</div>
           </div>
           <div class="cam-name-wrap">
             <label for="camName${i}">归入摄像头</label>
@@ -3132,6 +3137,7 @@
       S.cam.data = res.sources || null;
       S.cam.dirty = false;
       if (S.cam.data) camRender();
+      ensureCurrentCamera();
       camMsg("已保存摄像头绑定，时间轴、多画面和迁移归档已按新归属刷新", "ok");
       await reloadAfterMaintenance();
       if (S.mt.open) refreshMt(true);
@@ -3161,6 +3167,7 @@
         body: JSON.stringify({ path }),
       });
       S.cam.dirty = false;
+      ensureCurrentCamera();
       await camLoad(true);
       await reloadAfterMaintenance();
       if (S.mt.open) refreshMt(true);
@@ -3198,8 +3205,42 @@
     }
   }
 
+  function camChangeRoot() {
+    if (camBusy()) return;
+    openFolderPicker("选择整个软件要使用的录像主目录（活动目录），选好后会重新扫描；已添加的关联目录会保留", {
+      mode: "root",
+      initial: (S.cfg && S.cfg.root) || "",
+      onPick: async (path) => {
+        S.cam.saving = true;
+        camMsg("正在更换活动目录并重新扫描录像库…");
+        syncCamButtons();
+        try {
+          await api(`/api/fs/open?path=${encodeURIComponent(path)}`);
+          S.cam.dirty = false;
+          S.camChosen = true;
+          S.camCur = null;
+          S.mt.camera = "";
+          try { localStorage.removeItem("cam.camera"); } catch (_) {}
+          resetPlayer();
+          await pollScan();
+          if (S.cam.open) await camLoad(true);
+          await reloadAfterMaintenance();
+          if (S.mt.open) refreshMt(true);
+          camMsg("已更换活动目录。请在第 ② 步确认这些文件夹分别属于哪个摄像头，改完点「保存绑定」", "ok");
+          toast("活动目录已更换，录像库已刷新");
+        } catch (e) {
+          camMsg(`更换活动目录失败：${e.message}`, "err");
+          toast(`更换活动目录失败：${e.message}`, 4000);
+        } finally {
+          S.cam.saving = false;
+          syncCamButtons();
+        }
+      },
+    });
+  }
+
   function camAddRoot() {
-    openFolderPicker("选择要关联的录像目录（需飞牛授权且有读写权限，且不能与现有录像目录嵌套）", {
+    openFolderPicker("选择要添加的关联录像目录（需飞牛授权且有读写权限，且不能与现有录像目录嵌套）", {
       mode: "link",
       initial: (S.cfg && S.cfg.root) || "",
       onPick: async (path) => { await camLinkRoot(path); },

@@ -457,23 +457,23 @@
     <header class="cam-head">
       <div class="cam-head-txt">
         <h3 id="camTitle">目录与摄像头</h3>
-        <p class="cam-lead">扫描已授权的录像目录后，逐个确认每个文件夹归到哪个摄像头。填入相同名称的文件夹会合并成同一个摄像头，共用一条时间轴、多画面和迁移归档。</p>
+        <p class="cam-lead">按两步设置：先选择要查看的录像目录（活动目录 + 可选的关联目录），再确认这些目录里的文件夹分别归到哪个摄像头。填写相同名称即合并为同一个摄像头。</p>
       </div>
       <button class="icon-btn" id="camClose" type="button" title="关闭" aria-label="关闭目录与摄像头设置">✕</button>
     </header>
     <div class="cam-msg" id="camMsg" role="status" aria-live="polite" hidden></div>
     <div class="cam-body" id="camBody">
       <section class="cam-sec">
-        <div class="cam-sec-head"><span>录像目录</span><span class="cam-sec-note">只接受飞牛授权且可写的目录</span></div>
+        <div class="cam-sec-head"><span>① 选择要查看的录像目录</span><span class="cam-sec-note">活动目录可只读；关联目录需可写</span></div>
         <div class="cam-roots" id="camRoots"></div>
         <div class="cam-actions">
-          <button class="pill" id="camAddRoot" type="button">关联另一个目录</button>
+          <button class="pill" id="camAddRoot" type="button">添加关联目录</button>
           <button class="pill" id="camRescan" type="button">重新扫描</button>
         </div>
       </section>
       <section class="cam-sec">
-        <div class="cam-sec-head"><span>摄像头文件夹</span><span class="cam-sec-note" id="camSummary">—</span></div>
-        <p class="cam-tip">输入或选择摄像头名称确认归属；例如把「关联测试」和「摄像01」都填成「摄像01」，它们就属于同一个摄像头。留空表示按文件夹名自动识别。</p>
+        <div class="cam-sec-head"><span>② 确认文件夹属于哪个摄像头</span><span class="cam-sec-note" id="camSummary">—</span></div>
+        <p class="cam-tip">这里只列出上面目录里实际含录像的文件夹。把多个文件夹填成同一个摄像头名称，它们就合并到同一条时间轴、多画面和迁移归档；留空沿用自动识别。单个摄像头目录下的日期/小时子文件夹会自动算作一个摄像头。</p>
         <datalist id="camNames"></datalist>
         <div class="cam-folders" id="camFolders"></div>
       </section>
@@ -496,7 +496,7 @@
     <header class="cam-head">
       <div class="cam-head-txt">
         <h3 id="camSwitchTitle">切换摄像头</h3>
-        <p class="cam-lead">选择要查看的摄像头。左下角按钮会记住当前位置；需要修改目录归属时再进入「设置绑定目录」。</p>
+        <p class="cam-lead">选择要查看的摄像头。左下角按钮会记住当前位置；要更换录像目录或调整文件夹归属时，进入「设置绑定目录」。</p>
       </div>
       <button class="icon-btn" id="camSwitchClose" type="button" title="关闭" aria-label="关闭切换摄像头">✕</button>
     </header>

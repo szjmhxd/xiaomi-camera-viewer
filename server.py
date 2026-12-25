@@ -29,6 +29,7 @@ import argparse
 import hashlib
 import json
 import os
+import platform
 import re
 import shutil
 import socket
@@ -39,6 +40,7 @@ import threading
 import time
 import urllib.parse
 import uuid
+from collections import deque
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -500,6 +502,287 @@ def save_config(cache_dir: Path, data: dict) -> None:
             json.dumps(data, ensure_ascii=False, indent=2), "utf-8")
     except OSError:
         pass
+
+
+# ---- 应用日志：本地轮转保存，界面查看与导出前统一脱敏 ----
+
+LOG_DIR_NAME = "logs"
+LOG_FILE_NAME = "cam-viewer.log"
+LOG_MAX_BYTES = 2 * 1024 * 1024
+LOG_BACKUPS = 3
+LOG_MEMORY_LINES = 1000
+LOG_EXPORT_MAX_BYTES = 512 * 1024
+LOG_EXPORT_MAX_LINES = 2000
+LOG_REDACT_NOTICE = (
+    "日志在界面查看和导出时都会自动脱敏：隐藏目录路径、用户名、主机名、"
+    "IP/MAC、邮箱、摄像头名称与令牌等敏感信息，只保留排障所需的状态与错误摘要。"
+)
+
+
+class LogStore:
+    """轻量本地日志：内存保留最近记录，同时写入可按大小轮转的文件。
+
+    日志文件位于缓存目录的 logs/ 下；读取与导出都经过 redact_log_text，
+    因此界面和下载到的日志不会包含原始路径、IP、摄像头名称等隐私信息。
+    """
+
+    def __init__(self, cache_dir: Path):
+        self.dir = Path(cache_dir) / LOG_DIR_NAME
+        self.path = self.dir / LOG_FILE_NAME
+        self._lock = threading.Lock()
+        self._ring: deque[str] = deque(maxlen=LOG_MEMORY_LINES)
+        try:
+            self.dir.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            pass
+
+    @staticmethod
+    def _stamp() -> str:
+        return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+    def _rotate_if_needed(self) -> None:
+        try:
+            size = self.path.stat().st_size
+        except OSError:
+            return
+        if size < LOG_MAX_BYTES:
+            return
+        try:
+            oldest = self.dir / f"{LOG_FILE_NAME}.{LOG_BACKUPS}"
+            oldest.unlink(missing_ok=True)
+            for i in range(LOG_BACKUPS - 1, 0, -1):
+                src = self.dir / f"{LOG_FILE_NAME}.{i}"
+                dst = self.dir / f"{LOG_FILE_NAME}.{i + 1}"
+                if src.exists():
+                    os.replace(src, dst)
+            if self.path.exists():
+                os.replace(self.path, self.dir / f"{LOG_FILE_NAME}.1")
+        except OSError:
+            pass
+        try:
+            self.path.touch(exist_ok=True)
+        except OSError:
+            pass
+
+    def log(self, level: str, message) -> str:
+        level = str(level or "INFO").upper()
+        stamp = self._stamp()
+        raw = str(message).replace("\r\n", "\n").replace("\r", "\n")
+        parts = raw.split("\n") or [""]
+        lines = [f"[{stamp}] [{level}] {part}" for part in parts]
+        with self._lock:
+            for line in lines:
+                self._ring.append(line)
+                try:
+                    self.dir.mkdir(parents=True, exist_ok=True)
+                    self._rotate_if_needed()
+                    with open(self.path, "a", encoding="utf-8") as fp:
+                        fp.write(line + "\n")
+                except OSError:
+                    pass
+        return "\n".join(lines)
+
+    def info(self, message) -> str:
+        return self.log("INFO", message)
+
+    def warn(self, message) -> str:
+        return self.log("WARN", message)
+
+    def error(self, message) -> str:
+        return self.log("ERROR", message)
+
+    def _tail(self, max_lines: int, max_bytes: int) -> list[str]:
+        max_lines = max(1, int(max_lines))
+        max_bytes = max(1024, int(max_bytes))
+        with self._lock:
+            fallback = list(self._ring)[-max_lines:]
+        try:
+            with open(self.path, "rb") as fp:
+                fp.seek(0, os.SEEK_END)
+                size = fp.tell()
+                start = max(0, size - max_bytes)
+                fp.seek(start)
+                data = fp.read()
+            text = data.decode("utf-8", "replace")
+            if start > 0:
+                nl = text.find("\n")
+                if nl >= 0:
+                    text = text[nl + 1:]
+            lines = [ln for ln in text.splitlines() if ln.strip()]
+            if lines:
+                return lines[-max_lines:]
+        except OSError:
+            pass
+        return fallback
+
+    def recent(self, limit: int = 200) -> list[str]:
+        return self._tail(limit, LOG_EXPORT_MAX_BYTES)
+
+    def export_lines(self) -> list[str]:
+        return self._tail(LOG_EXPORT_MAX_LINES, LOG_EXPORT_MAX_BYTES)
+
+    def file_size(self) -> int:
+        try:
+            return self.path.stat().st_size
+        except OSError:
+            return 0
+
+
+def _log_redaction_context(app=None) -> dict:
+    """收集当前实例相关的敏感字面量，供日志脱敏使用。"""
+    paths: list[str] = []
+    cameras: list[str] = []
+    hosts: list[str] = []
+
+    def add_path(raw):
+        if not raw:
+            return
+        try:
+            text = str(raw).strip()
+            norm = os.path.normpath(text)
+        except Exception:
+            return
+        for v in (text, norm):
+            if len(v) >= 3 and v not in paths:
+                paths.append(v)
+                escaped = json.dumps(v)[1:-1]
+                if escaped not in paths:
+                    paths.append(escaped)
+
+    def add_cam(raw):
+        name = str(raw or "").strip()
+        if len(name) < 2:
+            return
+        if name.isdigit():
+            return
+        if name in ("摄像头", "目录", "主机", "用户", "路径", "已脱敏", "日志", "录像",
+                    "camera", "cam", "default", "main"):
+            return
+        if name not in cameras:
+            cameras.append(name)
+
+    try:
+        for p in configured_roots():
+            add_path(p)
+    except Exception:
+        pass
+    if app is not None:
+        try:
+            add_path(app.root)
+            add_path(app.cache_dir)
+            for entry in getattr(app, "recent", []) or []:
+                add_path(entry)
+            for entry in getattr(app, "linked_roots", []) or []:
+                add_path(entry.get("path") if isinstance(entry, dict) else entry)
+                if isinstance(entry, dict):
+                    add_cam(entry.get("camera"))
+            for entry in getattr(app, "camera_bindings", []) or []:
+                if isinstance(entry, dict):
+                    add_path(entry.get("path"))
+                    add_cam(entry.get("camera"))
+            idx = getattr(app, "index", None)
+            if idx is not None:
+                try:
+                    with idx.lock:
+                        for seg in idx.segs:
+                            add_cam(getattr(seg, "cam", ""))
+                            add_path(getattr(seg, "root", ""))
+                except Exception:
+                    pass
+            mt = getattr(app, "maintenance", None)
+            if mt is not None:
+                try:
+                    with mt.lock:
+                        for cam in (mt.camera_configs or {}):
+                            add_cam(cam)
+                        for cfg in [mt.config, *(mt.camera_configs or {}).values()]:
+                            dest = ((cfg or {}).get("migrate") or {}).get("dest")
+                            add_path(dest)
+                except Exception:
+                    pass
+        except Exception:
+            pass
+    try:
+        host = socket.gethostname().strip()
+        if len(host) >= 3 and host.lower() not in ("localhost", "localhost.localdomain"):
+            hosts.append(host)
+    except Exception:
+        pass
+    paths = sorted(set(paths), key=len, reverse=True)
+    cameras = sorted(set(cameras), key=len, reverse=True)
+    hosts = sorted(set(hosts), key=len, reverse=True)
+    return {"paths": paths, "cameras": cameras, "hosts": hosts}
+
+
+_IPV4_RE = re.compile(
+    r"(?<![\d.])(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}"
+    r"(?:25[0-5]|2[0-4]\d|1?\d?\d)(?![\d.])"
+)
+_MAC_RE = re.compile(r"(?<![0-9A-Fa-f:-])(?:[0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}(?![0-9A-Fa-f:-])")
+_EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+_WIN_PATH_RE = re.compile(r'(?<![A-Za-z0-9])[A-Za-z]:\\[^\s"\'<>，。；）)\]}]+')
+_WIN_ESCAPED_PATH_RE = re.compile(
+    r'(?<![A-Za-z0-9])[A-Za-z]:\\\\(?:[^"\\\s]|\\[^"\\\s])*')
+_POSIX_PATH_RE = re.compile(
+    r'(?<![A-Za-z0-9:/])/(?!(?:api|static|assets)(?:/|$|\?|"|[\'<>）)\]]))'
+    r'[^\s"\'<>，。；）)\]}]+'
+)
+
+
+def redact_log_text(text: str, app=None) -> str:
+    """对日志文本做脱敏。规则保守可靠，保证导出的日志可安全发给他人排查。"""
+    s = str(text or "")
+    if not s:
+        return ""
+    ctx = _log_redaction_context(app)
+    for lit in ctx["paths"]:
+        s = s.replace(lit, "<本地路径>")
+    for host in ctx["hosts"]:
+        s = s.replace(host, "<主机>")
+    # 用户目录、UNC 主机名
+    s = re.sub(r'(?i)([A-Za-z]:\\Users\\)[^\\\s"\'<>]+', r'\1<用户>', s)
+    s = re.sub(r'(/(?:home|Users)/)[^/\s"\'<>]+', r'\1<用户>', s)
+    s = re.sub(r'\\\\[^\\\s"\'<>]+\\', r'\\\\<主机>\\', s)
+    # 其余常见数据盘/用户目录绝对路径（保留 /api/、/static/ 等接口路径用于排错）
+    s = _WIN_ESCAPED_PATH_RE.sub("<本地路径>", s)
+    s = _WIN_PATH_RE.sub("<本地路径>", s)
+    s = _POSIX_PATH_RE.sub("<本地路径>", s)
+    # 结构化摄像头字段与常见中文写法
+    s = re.sub(r'("camera"\s*:\s*")[^"]*(")', r'\1<摄像头>\2', s)
+    s = re.sub(r'(?i)\bcamera=([^\s,;，]+)', 'camera=<摄像头>', s)
+    s = re.sub(r'摄像头「[^」]*」', '摄像头「<摄像头>」', s)
+    for cam in ctx["cameras"]:
+        s = s.replace(cam, "<摄像头>")
+    # 网络与账号隐私
+    s = _MAC_RE.sub("<MAC>", s)
+    s = _IPV4_RE.sub("<IP>", s)
+    s = _EMAIL_RE.sub("<邮箱>", s)
+    # 令牌、密码与 URL 查询参数值
+    s = re.sub(r'(?i)(authorization\s*[:=]\s*(?:bearer|basic)\s+)[^\s,;]+', r'\1<已脱敏>', s)
+    s = re.sub(r'(?i)\bbearer\s+[A-Za-z0-9._~+/-]+=*', 'Bearer <已脱敏>', s)
+    s = re.sub(
+        r'(?i)(["\']?(?:password|passwd|pwd|token|secret|api[_-]?key|cookie|session)["\']?'
+        r'\s*[:=]\s*["\']?)([^\s,;&"\'<>]+)',
+        r'\1<已脱敏>', s)
+    s = re.sub(r'([?&][A-Za-z0-9_.-]+)=([^&\s"\'<>]+)', r'\1=<已脱敏>', s)
+    return s
+
+
+def build_log_export(app) -> tuple[str, str]:
+    now = datetime.now()
+    lines = app.logs.export_lines()
+    redacted = redact_log_text("\n".join(lines), app).splitlines()
+    header = [
+        "摄像头回放台日志（已脱敏）",
+        f"版本: {VERSION}",
+        f"导出时间: {now.strftime('%Y-%m-%d %H:%M:%S')}",
+        f"系统: {platform.system()} {platform.release()} / Python {sys.version_info.major}.{sys.version_info.minor}",
+        f"脱敏说明: {LOG_REDACT_NOTICE}",
+        "-" * 60,
+    ]
+    body = header + redacted[-LOG_EXPORT_MAX_LINES:]
+    filename = f"cam-viewer-logs-{now.strftime('%Y%m%d-%H%M%S')}.txt"
+    return "\n".join(body) + "\n", filename
 
 
 # ---- 目录浏览（给网页里的"选择文件夹"用）----
@@ -1470,6 +1753,7 @@ class App:
     def __init__(self, cache_dir: Path, height, fps, crf, max_gb,
                  root: Path | None = None, encoder_mode="auto", hwdecode=None):
         self.cache_dir = cache_dir
+        self.logs = LogStore(cache_dir)
         self.encoder = Encoder(cache_dir, height, fps, crf, max_gb, encoder_mode,
                                hwdecode=hwdecode)
         self.index: Index | None = None
@@ -1485,6 +1769,12 @@ class App:
         if root is not None:
             self.set_root(root, wait=True)
         self.maintenance = Maintenance(self)
+        if self.encoder.fallback_reason:
+            self.logs.warn(
+                f"转码方式 {self.encoder.mode} 不可用，已自动回退到 {self.encoder.active}："
+                f"{self.encoder.fallback_reason}")
+        self.logs.info(
+            f"应用初始化完成 v{VERSION}，编码方式 {self.encoder.mode}（实际 {self.encoder.active}）")
 
     @staticmethod
     def _norm_linked_roots(raw) -> list[dict]:
@@ -1594,6 +1884,7 @@ class App:
         else:
             self.linked_roots.append({"path": str(target), "camera": cam, "archive": bool(archive)})
         self._save_root_cfg()
+        self.logs.info(f"添加活动目录: {target} camera={cam or '自动'} archive={bool(archive)}")
         self.set_root(self.root, wait=wait)
         return self.status()
 
@@ -1604,6 +1895,7 @@ class App:
         if len(self.linked_roots) == before:
             raise ValueError("关联目录不存在")
         self._save_root_cfg()
+        self.logs.info(f"移除活动目录: {path}")
         if self.root:
             self.set_root(self.root, wait=wait)
         return self.status()
@@ -1645,6 +1937,7 @@ class App:
         for ent in self.linked_roots:
             ent["camera"] = ""
         self._save_root_cfg()
+        self.logs.info(f"保存摄像头绑定: 共 {len(out)} 个文件夹")
         self.set_root(self.root, wait=wait)
         return self.status()
 
@@ -1738,14 +2031,22 @@ class App:
         idx = self.index
 
         def work():
+            started_at = time.time()
             try:
                 idx.refresh()
+                st = idx.stats()
+                self.logs.info(
+                    f"扫描完成: 录像={st.get('files', 0)} 天={st.get('days', 0)} "
+                    f"摄像头={len(st.get('cameras') or [])} 跳过={st.get('skipped', 0)} "
+                    f"耗时={round(time.time() - started_at, 2)}s")
                 self._remember(target)
             except Exception as exc:
                 self.scan_error = f"{type(exc).__name__}: {exc}"
+                self.logs.error(f"扫描失败: {type(exc).__name__}: {exc}")
             finally:
                 self.scanning = False
 
+        self.logs.info(f"开始扫描录像目录: {target}")
         if wait:
             work()
         else:
@@ -1775,6 +2076,225 @@ class App:
             "recent": [p for p in self.recent if path_allowed(p, self.cache_dir)],
             "linked_roots": linked,
         }
+
+    # -- 配置备份、导入与重置 ---------------------------------------------
+    @staticmethod
+    def _iso_now() -> str:
+        return datetime.now().astimezone().isoformat(timespec="seconds")
+
+    def export_config(self) -> dict:
+        """导出可移植的应用配置（不包含录像、缓存、日志和维护运行历史）。"""
+        linked = []
+        for ent in self.linked_roots:
+            try:
+                p = Path(ent["path"])
+                if not p.is_dir() or not path_allowed(p, self.cache_dir):
+                    continue
+            except OSError:
+                continue
+            linked.append({
+                "path": ent["path"], "camera": ent.get("camera", ""),
+                "archive": bool(ent.get("archive")),
+            })
+        bindings = []
+        for ent in self.camera_bindings:
+            try:
+                p = Path(ent["path"])
+                if not p.is_dir() or not path_allowed(p, self.cache_dir):
+                    continue
+            except OSError:
+                continue
+            bindings.append({"path": ent["path"], "camera": ent["camera"]})
+        root_ok = bool(self.root) and path_allowed(self.root, self.cache_dir)
+        return {
+            "app": "cam-viewer",
+            "type": "config",
+            "configVersion": 1,
+            "appVersion": VERSION,
+            "exportedAt": self._iso_now(),
+            "config": {
+                "root": str(self.root) if root_ok else None,
+                "linked_roots": linked,
+                "camera_bindings": bindings,
+                "encoder": self.encoder.mode,
+                "maintenance": self.maintenance.export_config(),
+            },
+        }
+
+    def import_config(self, payload) -> dict:
+        """导入配置文件；目录不可用会跳过并给出警告，避免整份配置无法恢复。"""
+        if not isinstance(payload, dict):
+            raise ValueError("配置文件格式不正确")
+        if payload.get("app") != "cam-viewer" or payload.get("type") != "config":
+            raise ValueError("这不是摄像头回放台导出的配置文件")
+        try:
+            config_version = int(payload.get("configVersion"))
+        except (TypeError, ValueError):
+            raise ValueError("配置文件缺少版本信息")
+        if config_version != 1:
+            raise ValueError(f"暂不支持配置版本 {config_version}")
+        data = payload.get("config")
+        if not isinstance(data, dict):
+            raise ValueError("配置文件缺少 config 内容")
+        if self.scanning:
+            raise RuntimeError("正在扫描录像目录，请稍候再导入配置")
+        with self.maintenance.lock:
+            if self.maintenance.running is not None:
+                raise RuntimeError("录像维护任务执行中，请稍候再导入配置")
+
+        warnings: list[str] = []
+        seen_warn: set[str] = set()
+
+        def warn(msg: str) -> None:
+            msg = str(msg or "").strip()
+            if msg and msg not in seen_warn and len(warnings) < 20:
+                seen_warn.add(msg)
+                warnings.append(msg)
+
+        def check_dir(raw, label: str):
+            text = str(raw or "").strip()
+            if not text:
+                return None
+            if not os.path.isabs(text):
+                warn(f"{label}不是绝对路径，已忽略")
+                return None
+            try:
+                p = Path(os.path.normpath(os.path.expanduser(text)))
+                if not p.is_dir():
+                    warn(f"{label}不存在，已忽略：{p}")
+                    return None
+                if not path_allowed(p, self.cache_dir):
+                    warn(f"{label}不在飞牛授权目录内，已忽略：{p}")
+                    return None
+            except OSError:
+                warn(f"{label}无法访问，已忽略")
+                return None
+            return p
+
+        root_path = check_dir(data.get("root"), "录像目录")
+        root_key = _norm_real(root_path) if root_path else None
+
+        linked: list[dict] = []
+        seen_roots: set[str] = set()
+        raw_linked = data.get("linked_roots")
+        if isinstance(raw_linked, list):
+            for item in raw_linked:
+                if isinstance(item, str):
+                    raw_path, cam, archive = item, "", False
+                elif isinstance(item, dict):
+                    raw_path = item.get("path")
+                    cam = _safe_camera_name(item.get("camera"))
+                    archive = bool(item.get("archive"))
+                else:
+                    continue
+                label = f"活动目录「{cam or Path(str(raw_path or '')).name or '未命名'}」"
+                p = check_dir(raw_path, label)
+                if p is None:
+                    continue
+                key = _norm_real(p)
+                if root_key and key == root_key:
+                    warn(f"活动目录与录像主目录相同，已忽略：{p.name}")
+                    continue
+                if key in seen_roots:
+                    continue
+                seen_roots.add(key)
+                linked.append({"path": str(p), "camera": cam, "archive": archive})
+
+        active_roots = ([root_path] if root_path else []) + [Path(e["path"]) for e in linked]
+        bindings: list[dict] = []
+        seen_bind: dict[str, int] = {}
+        raw_bind = data.get("camera_bindings")
+        if isinstance(raw_bind, list):
+            for item in raw_bind:
+                if not isinstance(item, dict):
+                    continue
+                cam = _safe_camera_name(item.get("camera"))
+                if not cam:
+                    continue
+                p = check_dir(item.get("path"), f"文件夹「{Path(str(item.get('path') or '')).name or '未命名'}」")
+                if p is None:
+                    continue
+                if active_roots and not any(_path_under(p, r) for r in active_roots):
+                    warn(f"绑定文件夹不在导入的录像目录中，已忽略：{p.name}")
+                    continue
+                key = _norm_real(p)
+                ent = {"path": str(p), "camera": cam}
+                if key in seen_bind:
+                    bindings[seen_bind[key]] = ent
+                else:
+                    seen_bind[key] = len(bindings)
+                    bindings.append(ent)
+
+        enc = str(data.get("encoder") or "auto").strip().lower()
+        if enc not in ENCODER_MODES:
+            warn("未知的转码方式，已恢复为自动")
+            enc = "auto"
+        elif enc in ENCODER_HW_ORDER and not self.encoder.availability.get(enc, (False, ""))[0]:
+            warn(f"当前设备不支持 {enc.upper()} 转码，已恢复为自动")
+            enc = "auto"
+
+        mt_cfg, mt_cams = self.maintenance.prepare_import_config(
+            data.get("maintenance"), warnings, warn)
+
+        with self._lock:
+            if self.scanning:
+                raise RuntimeError("正在扫描录像目录，请稍候再导入配置")
+
+        cfg_to_save = {
+            "encoder": enc,
+            "recent": [str(root_path)] if root_path else [],
+            "linked_roots": linked,
+            "camera_bindings": bindings,
+        }
+        if root_path:
+            cfg_to_save["root"] = str(root_path)
+        save_config(self.cache_dir, cfg_to_save)
+        with self.encoder._state_lock:
+            self.encoder.mode = enc
+            self.encoder.active, self.encoder.fallback_reason = self.encoder._resolve()
+        self.maintenance.apply_import_config(mt_cfg, mt_cams)
+        self.recent = [str(root_path)] if root_path else []
+        self.linked_roots = linked
+        self.camera_bindings = bindings
+        if root_path:
+            self.root = root_path
+            self.set_root(root_path, wait=False)
+        else:
+            with self._lock:
+                self.root = None
+                self.index = None
+                self.scanning = False
+                self.scan_error = ""
+        self.logs.info(
+            f"导入配置完成: root={'有' if root_path else '无'} 活动目录={len(linked)} "
+            f"绑定={len(bindings)} 转码={enc} 警告={len(warnings)}")
+        return {"ok": True, "warnings": warnings, "status": self.status(),
+                "scanning": bool(root_path)}
+
+    def reset_config(self) -> dict:
+        """恢复默认配置；保留录像文件、缓存、日志和维护历史。"""
+        if self.scanning:
+            raise RuntimeError("正在扫描录像目录，请稍候再重置配置")
+        with self.maintenance.lock:
+            if self.maintenance.running is not None:
+                raise RuntimeError("录像维护任务执行中，请稍候再重置配置")
+        with self._lock:
+            if self.scanning:
+                raise RuntimeError("正在扫描录像目录，请稍候再重置配置")
+            self.root = None
+            self.index = None
+            self.scanning = False
+            self.scan_error = ""
+            self.recent = []
+            self.linked_roots = []
+            self.camera_bindings = []
+        save_config(self.cache_dir, {"encoder": "auto"})
+        with self.encoder._state_lock:
+            self.encoder.mode = "auto"
+            self.encoder.active, self.encoder.fallback_reason = self.encoder._resolve()
+        self.maintenance.reset_config()
+        self.logs.info("已重置配置为默认值（录像、缓存、日志与维护历史保留）")
+        return {"ok": True, "status": self.status()}
 
 
 
@@ -2077,6 +2597,93 @@ class Maintenance:
         except OSError:
             pass
 
+    # -- 配置备份、导入与重置 ---------------------------------------------
+    def export_config(self) -> dict:
+        with self.lock:
+            return {
+                "config": self._copy_cfg(self.config),
+                "camera_configs": {k: self._copy_cfg(v) for k, v in self.camera_configs.items()},
+            }
+
+    def reset_config(self) -> None:
+        """恢复维护默认配置；保留运行历史与压缩统计。"""
+        with self.lock:
+            self.config = {k: dict(v) for k, v in DEFAULT_MAINT_CONFIG.items()}
+            self.camera_configs = {}
+            self.last_scheduled = {}
+            self._plans = {}
+            self._save()
+
+    def _sanitize_import_cfg(self, patch, label: str, warn) -> dict:
+        if not isinstance(patch, dict):
+            raise ValueError(f"{label}格式不正确")
+        clean = json.loads(json.dumps(patch))
+        comp = clean.get("compress")
+        if isinstance(comp, dict):
+            enc = str(comp.get("encoder") or "auto").strip().lower()
+            if enc not in ENCODER_MODES:
+                warn(f"{label}的压缩编码器未知，已恢复为自动")
+                comp["encoder"] = "auto"
+            elif enc in ENCODER_HW_ORDER:
+                avail = getattr(self.app.encoder, "availability", {}).get(enc, (False, ""))[0]
+                if not avail:
+                    warn(f"{label}的压缩编码器 {enc.upper()} 当前不可用，已恢复为自动")
+                    comp["encoder"] = "auto"
+        mig = clean.get("migrate")
+        if isinstance(mig, dict) and str(mig.get("dest") or "").strip():
+            raw_dest = str(mig.get("dest") or "").strip()
+            dest_ok = False
+            try:
+                if os.path.isabs(raw_dest):
+                    dpath = Path(os.path.normpath(os.path.expanduser(raw_dest)))
+                    if dpath.is_dir() and path_allowed(dpath, self.cache_dir) and dir_writable(dpath):
+                        mig["dest"] = str(dpath)
+                        dest_ok = True
+            except OSError:
+                dest_ok = False
+            if not dest_ok:
+                warn(f"{label}的迁移目标目录不可用，已清空：{Path(raw_dest).name or raw_dest}")
+                mig["dest"] = ""
+        return clean
+
+    def prepare_import_config(self, raw, warnings: list, warn) -> tuple[dict, dict]:
+        """校验导入的维护配置并与主配置导入的目录状态解耦。"""
+        default_cfg = {k: dict(v) for k, v in DEFAULT_MAINT_CONFIG.items()}
+        if raw is None:
+            return default_cfg, {}
+        if not isinstance(raw, dict):
+            warn("维护配置格式不正确，已恢复为默认设置")
+            return default_cfg, {}
+        raw_cfg = raw.get("config") if "config" in raw else raw
+        try:
+            clean = self._sanitize_import_cfg(raw_cfg, "维护配置", warn)
+            global_cfg = self._norm_config(
+                clean, base=DEFAULT_MAINT_CONFIG, check_dest_context=False)
+        except ValueError as exc:
+            raise ValueError(f"维护配置无效：{exc}")
+        cam_cfgs: dict[str, dict] = {}
+        raw_cams = raw.get("camera_configs")
+        if isinstance(raw_cams, dict):
+            for cam, ccfg in raw_cams.items():
+                cam_name = str(cam or "").strip()[:80]
+                if not cam_name:
+                    continue
+                try:
+                    clean_c = self._sanitize_import_cfg(ccfg, f"摄像头「{cam_name}」的维护配置", warn)
+                    cam_cfgs[cam_name] = self._norm_config(
+                        clean_c, base=DEFAULT_MAINT_CONFIG, check_dest_context=False)
+                except ValueError as exc:
+                    warn(f"摄像头「{cam_name}」的维护配置无效，已跳过")
+        return global_cfg, cam_cfgs
+
+    def apply_import_config(self, global_cfg: dict, cam_cfgs: dict) -> None:
+        with self.lock:
+            self.config = {k: dict(v) for k, v in global_cfg.items()}
+            self.camera_configs = {k: self._copy_cfg(v) for k, v in cam_cfgs.items()}
+            self.last_scheduled = {}
+            self._plans = {}
+            self._save()
+
     # -- 配置校验 ---------------------------------------------------------
     @staticmethod
     def _int_range(value, lo: int, hi: int, name: str) -> int:
@@ -2102,7 +2709,7 @@ class Maintenance:
             raise ValueError(f"{name} 需在 {lo}–{hi} 之间")
         return round(n, 2)
 
-    def _norm_config(self, patch, base=None) -> dict:
+    def _norm_config(self, patch, base=None, check_dest_context: bool = True) -> dict:
         old = base if base is not None else self.config
         merged = {k: dict(v) for k, v in old.items()}
         for k in MT_TASKS:
@@ -2179,9 +2786,10 @@ class Maintenance:
                 raise ValueError("迁移目标目录不在授权目录内")
             if not dir_writable(dest):
                 raise ValueError("迁移目标目录没有读写权限，请选择飞牛授权的可写文件夹")
-            reason = self._migration_dest_error(dest)
-            if reason:
-                raise ValueError(reason)
+            if check_dest_context:
+                reason = self._migration_dest_error(dest)
+                if reason:
+                    raise ValueError(reason)
             m["dest"] = str(dest)
         else:
             m["dest"] = ""
@@ -2314,6 +2922,11 @@ class Maintenance:
             else:
                 self.config = new
             self._save()
+        self.app.logs.info(
+            f"保存维护配置 camera={cam or '默认'} "
+            f"压缩={'开' if new['compress'].get('enabled') else '关'} "
+            f"清理={'开' if new['cleanup'].get('enabled') else '关'} "
+            f"迁移={'开' if new['migrate'].get('enabled') else '关'}")
         return self.api_state(camera=cam or None)
 
     # -- 后台调度 ---------------------------------------------------------
@@ -2926,7 +3539,29 @@ class Maintenance:
                     self.running = None
                     self.cancel_event.clear()
                     self._save()
+                detail = ""
+                if isinstance(summary, dict):
+                    keys = ("files", "compressed", "skipped", "failed", "no_gain",
+                            "deleted", "freed", "offs", "saved", "moved", "merged",
+                            "groups", "outputs", "purged", "trash_purged")
+                    parts = [f"{k}={summary[k]}" for k in keys if k in summary]
+                    if parts:
+                        detail = " " + " ".join(parts)
+                level = "ERROR" if status == "failed" else "INFO"
+                text = (f"维护任务结束 task={task} id={job['id']} status={status} "
+                        f"trigger={'manual' if manual else 'scheduled'} "
+                        f"camera={job.get('camera') or '默认'}{detail}")
+                if error:
+                    text += f" error={error}"
+                if level == "ERROR":
+                    self.app.logs.error(text)
+                else:
+                    self.app.logs.info(text)
 
+        self.app.logs.info(
+            f"维护任务开始 task={task} id={job['id']} "
+            f"trigger={'manual' if manual else 'scheduled'} "
+            f"camera={job_camera or '默认'} total={job['total']} bytes={job['bytes_total']}")
         threading.Thread(target=worker, daemon=True, name=f"maintenance-{task}").start()
         return dict(job)
 
@@ -2936,7 +3571,10 @@ class Maintenance:
                 return False
             self.cancel_event.set()
             self.running["cancel_requested"] = True
-            return True
+            task = self.running.get("task", "")
+            job_id = self.running.get("id", "")
+        self.app.logs.info(f"请求取消维护任务 task={task} id={job_id}")
+        return True
 
     def _job_update(self, **kw) -> None:
         with self.lock:
@@ -2953,6 +3591,10 @@ class Maintenance:
             "bytes": (summary or {}).get("bytes", 0) if isinstance(summary, dict) else 0,
         })
         self.history = self.history[:50]
+        if status == "failed":
+            self.app.logs.warn(
+                f"维护任务未能执行 task={task} trigger={'manual' if manual else 'scheduled'} "
+                f"camera={camera or '默认'} error={error}")
 
     # -- 压缩 -------------------------------------------------------------
     def _run_dispatch(self, task: str, plan: dict, job: dict):
@@ -4071,6 +4713,19 @@ class Handler(BaseHTTPRequestHandler):
     def _err(self, code, msg):
         self._json({"error": msg}, code)
 
+    def _raw_download(self, body: bytes, ctype: str, filename: str):
+        self.send_response(200)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Disposition",
+                         f"attachment; filename*=UTF-8''{urllib.parse.quote(filename)}")
+        self.end_headers()
+        try:
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
     def _serve_file(self, path: Path, ctype: str, download: str | None = None,
                     range_ok=True):
         try:
@@ -4157,11 +4812,21 @@ class Handler(BaseHTTPRequestHandler):
                 return self._api_cam_bindings()
             if path == "/api/fs/mkdir":
                 return self._api_fs_mkdir()
+            if path == "/api/config/import":
+                return self._api_config_import()
+            if path == "/api/config/reset":
+                return self._api_config_reset()
             return self._err(404, "未知路径")
         except (BrokenPipeError, ConnectionResetError):
             self.close_connection = True
         except Exception as exc:  # 顶层兜底
             self.close_connection = True
+            try:
+                self.app.logs.error(
+                    f"POST 接口异常 path={urllib.parse.urlsplit(self.path).path} "
+                    f"{type(exc).__name__}: {exc}")
+            except Exception:
+                pass
             try:
                 self._err(500, f"{type(exc).__name__}: {exc}")
             except Exception:
@@ -4282,6 +4947,9 @@ class Handler(BaseHTTPRequestHandler):
                 "/api/fs/open": self._api_open,
                 "/api/cameras/sources": self._api_cam_sources,
                 "/api/maintenance": self._api_mt_status,
+                "/api/config/export": self._api_config_export,
+                "/api/logs": self._api_logs,
+                "/api/logs/export": self._api_logs_export,
             }.get(path)
             if api:
                 return api(q)
@@ -4289,6 +4957,12 @@ class Handler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError):
             return
         except Exception as exc:  # 顶层兜底，单请求出错不影响服务
+            try:
+                self.app.logs.error(
+                    f"GET 接口异常 path={urllib.parse.urlsplit(self.path).path} "
+                    f"{type(exc).__name__}: {exc}")
+            except Exception:
+                pass
             try:
                 self._err(500, f"{type(exc).__name__}: {exc}")
             except Exception:
@@ -4369,6 +5043,64 @@ class Handler(BaseHTTPRequestHandler):
             "now": int(time.time()),
             "server_now": local_now_info(),
         })
+
+    # -- 配置导入导出、重置与日志 -----------------------------------------
+    def _api_config_export(self, q):
+        payload = self.app.export_config()
+        body = json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8")
+        filename = f"cam-viewer-config-{datetime.now().strftime('%Y%m%d-%H%M%S')}.json"
+        cfg = payload.get("config") or {}
+        self.app.logs.info(
+            f"导出配置 v{VERSION} 活动目录={len(cfg.get('linked_roots') or [])} "
+            f"绑定={len(cfg.get('camera_bindings') or [])}")
+        self._raw_download(body, "application/json; charset=utf-8", filename)
+
+    def _api_config_import(self):
+        try:
+            data = self._read_json_body(limit=1024 * 1024)
+        except ValueError as exc:
+            return self._err(400, str(exc))
+        try:
+            res = self.app.import_config(data)
+        except Exception as exc:
+            self.app.logs.warn(f"导入配置失败: {type(exc).__name__}: {exc}")
+            return self._mt_fail(exc)
+        for warning in (res.get("warnings") or [])[:20]:
+            self.app.logs.warn(f"导入配置提示: {warning}")
+        self._json(res)
+
+    def _api_config_reset(self):
+        try:
+            data = self._read_json_body()
+            if data.get("confirm") is not True:
+                raise ValueError("请先确认要重置配置")
+            res = self.app.reset_config()
+        except Exception as exc:
+            return self._mt_fail(exc)
+        self._json(res)
+
+    def _api_logs(self, q):
+        try:
+            limit = int(q.get("limit") or 200)
+        except (TypeError, ValueError):
+            limit = 200
+        limit = max(20, min(1000, limit))
+        raw_lines = self.app.logs.recent(limit)
+        lines = redact_log_text("\n".join(raw_lines), self.app).splitlines()[-limit:]
+        self._json({
+            "lines": lines,
+            "count": len(lines),
+            "redacted": True,
+            "notice": LOG_REDACT_NOTICE,
+            "file_size": self.app.logs.file_size(),
+            "max_bytes": LOG_MAX_BYTES,
+            "backups": LOG_BACKUPS,
+        })
+
+    def _api_logs_export(self, q):
+        text, filename = build_log_export(self.app)
+        self.app.logs.info("已导出脱敏日志")
+        self._raw_download(text.encode("utf-8"), "text/plain; charset=utf-8", filename)
 
     def _api_set_encoder(self):
         try:
@@ -4843,7 +5575,44 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):
         if "/api/stream" in self.path or "/api/media" in self.path:
             return
-        sys.stderr.write("[%s] %s\n" % (self.log_date_time_string(), fmt % args))
+        try:
+            line = fmt % args
+        except Exception:
+            line = str(fmt)
+        sys.stderr.write("[%s] %s\n" % (self.log_date_time_string(), line))
+        m = re.match(
+            r'"(?P<method>[A-Z]+)\s+(?P<target>\S+)(?:\s+HTTP/[\d.]+)?"\s+(?P<status>\d{3})',
+            line)
+        if not m:
+            return
+        try:
+            status = int(m.group("status"))
+            raw_path = urllib.parse.urlsplit(m.group("target")).path
+            target_path = strip_base_path(urllib.parse.unquote(raw_path))
+        except Exception:
+            return
+        if not target_path.startswith("/api/"):
+            if status >= 400:
+                self._log_http(m.group("method"), "/static", status)
+            return
+        skip = ("/api/stream", "/api/media", "/api/thumb", "/api/prepare",
+                "/api/status", "/api/scan", "/api/logs")
+        if any(target_path == s or target_path.startswith(s + "/") for s in skip):
+            return
+        self._log_http(m.group("method"), target_path, status)
+
+    def _log_http(self, method: str, path: str, status: int) -> None:
+        try:
+            logs = self.app.logs
+        except Exception:
+            return
+        text = f"HTTP {method} {path} -> {status}"
+        if status >= 500:
+            logs.error(text)
+        elif status >= 400:
+            logs.warn(text)
+        else:
+            logs.info(text)
 
 
 # --------------------------------------------------------------------------
@@ -4906,6 +5675,13 @@ def main(argv=None) -> int:
     encoder_mode = args.encoder or os.environ.get("CAM_ENCODER") or saved_encoder or "auto"
     app = App(cache_dir, args.height, args.fps, args.crf, args.cache_max_gb,
               encoder_mode=encoder_mode, hwdecode=args.hwdecode)
+    app.logs.info(
+        f"服务启动 v{VERSION} 平台={platform.system()} {platform.release()} "
+        f"Python={platform.python_version()}")
+    app.logs.info(f"缓存目录: {cache_dir}")
+    app.logs.info(
+        f"编码方式: {app.encoder.mode} 实际={app.encoder.active} "
+        f"硬件解码={'开' if app.encoder.hwdecode else '关'}")
     print(f"[*] 转码方式 : {app.encoder.describe()}"
           + ("（含硬件解码）" if app.encoder.hwdecode and app.encoder.active in ENCODER_HW_ORDER
              else ("（硬件解码已关闭）" if not app.encoder.hwdecode else "")))
@@ -4952,6 +5728,7 @@ def main(argv=None) -> int:
             print(f"[i] 提示：录像所在磁盘仅剩 {human_size(avail)}，只读取不写入。")
     else:
         print("[i] 尚未选择录像目录，启动后在网页里点「选择文件夹」。")
+        app.logs.info("尚未选择录像目录")
 
     app.maintenance.start_scheduler()
 
@@ -5011,6 +5788,8 @@ def main(argv=None) -> int:
     except KeyboardInterrupt:
         print("\n[*] 已停止")
     finally:
+        app.logs.info("服务停止")
+        app.maintenance.stop_scheduler()
         httpd.server_close()
         if socket_path is not None:
             try:

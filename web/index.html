@@ -57,6 +57,7 @@
     <div class="side-foot">
       <button class="ghost-btn only-mobile" id="btnCamerasSide" type="button">目录与摄像头</button>
       <button class="ghost-btn only-mobile" id="btnMaintenanceSide" type="button">录像维护</button>
+      <button class="ghost-btn only-mobile" id="btnSettingsSide" type="button">设置与日志</button>
       <button class="ghost-btn" id="btnFolder2">设置绑定目录</button>
       <button class="ghost-btn" id="btnRefresh">重新扫描</button>
     </div>
@@ -116,6 +117,13 @@
                stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <path d="M4 7h8M16 7h4M4 12h3M11 12h9M4 17h9M17 17h3"/>
             <circle cx="14" cy="7" r="2"/><circle cx="9" cy="12" r="2"/><circle cx="15" cy="17" r="2"/>
+          </svg>
+        </button>
+        <button class="icon-btn" id="btnSettings" type="button" title="设置与日志（配置备份 / 重置 / 日志）" aria-label="设置与日志">
+          <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor"
+               stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="3"/>
+            <path d="M19.4 15a1.7 1.7 0 0 0 .34 1.88l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.7 1.7 0 0 0-1.88-.34 1.7 1.7 0 0 0-1 1.55V21a2 2 0 1 1-4 0v-.09a1.7 1.7 0 0 0-1.11-1.55 1.7 1.7 0 0 0-1.88.34l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.7 1.7 0 0 0 4.6 15a1.7 1.7 0 0 0-1.55-1H3a2 2 0 1 1 0-4h.09A1.7 1.7 0 0 0 4.64 8.9a1.7 1.7 0 0 0-.34-1.88l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.7 1.7 0 0 0 9 4.6a1.7 1.7 0 0 0 1-1.55V3a2 2 0 1 1 4 0v.09a1.7 1.7 0 0 0 1 1.55 1.7 1.7 0 0 0 1.88-.34l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.7 1.7 0 0 0 19.4 9c.14.5.56.87 1.07 1H21a2 2 0 1 1 0 4h-.09c-.51.13-.93.5-1.07 1Z"/>
           </svg>
         </button>
         <button class="icon-btn" id="btnStandalone" title="在新页面独立打开回放台" aria-label="独立页面打开">
@@ -541,6 +549,78 @@
       <button class="pill" id="mtConfirmCancel" type="button">取消</button>
       <button class="pill on" id="mtConfirmOk" type="button">确认</button>
     </div>
+  </div>
+</div>
+
+<!-- 设置与日志 -->
+<div class="modal-mask" id="settingsModal" hidden>
+  <div class="modal st-modal" role="dialog" aria-modal="true" aria-labelledby="stTitle">
+    <header class="st-head">
+      <div class="st-head-txt">
+        <h3 id="stTitle">设置与日志</h3>
+        <p class="st-lead">备份或恢复应用配置，或导出已脱敏的运行日志用于排查问题。所有操作都只涉及配置与日志，不会修改录像文件。</p>
+      </div>
+      <button class="icon-btn" id="stClose" type="button" title="关闭" aria-label="关闭设置与日志">✕</button>
+    </header>
+    <div class="st-msg" id="stMsg" role="status" aria-live="polite" hidden></div>
+    <div class="st-body" id="stBody">
+      <section class="st-group" aria-labelledby="stConfigTitle">
+        <div class="st-group-head">
+          <h4 id="stConfigTitle">配置备份与恢复</h4>
+          <span class="st-group-note">JSON 配置文件</span>
+        </div>
+        <div class="st-card">
+          <p class="st-desc">导出当前的录像目录、活动目录、摄像头归属、转码方式与录像维护设置。不包含录像文件、播放缓存、日志和维护历史。<strong>配置文件内含本地文件夹路径</strong>，请妥善保管。</p>
+          <p class="st-summary" id="stConfigSummary">正在读取当前配置…</p>
+          <div class="st-actions">
+            <button class="pill st-btn-accent" id="stExportConfig" type="button">导出配置</button>
+            <button class="pill" id="stImportConfig" type="button">导入配置…</button>
+            <input id="stImportInput" type="file" accept=".json,application/json" hidden>
+          </div>
+          <div class="st-warn" id="stWarn" role="status" aria-live="polite" hidden></div>
+        </div>
+      </section>
+
+      <section class="st-group" aria-labelledby="stResetTitle">
+        <div class="st-group-head">
+          <h4 id="stResetTitle">配置重置</h4>
+          <span class="st-group-note">保留录像与日志</span>
+        </div>
+        <div class="st-card">
+          <p class="st-desc">恢复默认配置：清空录像目录、最近目录、活动目录和摄像头绑定，转码方式恢复为「自动」，录像维护恢复默认关闭。<strong>不会删除磁盘上的录像、播放缓存、日志、维护历史与压缩统计。</strong>扫描或维护任务运行期间无法重置。</p>
+          <div class="st-actions">
+            <button class="pill st-btn-danger" id="stResetConfig" type="button">重置配置…</button>
+          </div>
+        </div>
+      </section>
+
+      <section class="st-group" aria-labelledby="stLogsTitle">
+        <div class="st-group-head">
+          <h4 id="stLogsTitle">运行日志</h4>
+          <span class="st-group-note">用于排查问题</span>
+        </div>
+        <div class="st-card">
+          <div class="st-notice">
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor"
+                 stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M12 3 5 6v5c0 4.4 2.9 8.4 7 10 4.1-1.6 7-5.6 7-10V6l-7-3Z"/>
+              <path d="m9 12 2 2 4-4"/>
+            </svg>
+            <p id="stLogNotice"><strong>日志会脱敏</strong>：界面查看和导出时都会自动隐藏目录路径、用户名、主机名、IP/MAC、邮箱、摄像头名称、令牌等敏感信息，只保留排障所需的状态与错误摘要。</p>
+          </div>
+          <div class="st-actions">
+            <button class="pill" id="stLogsRefresh" type="button">刷新日志</button>
+            <button class="pill st-btn-accent" id="stLogsExport" type="button">导出脱敏日志</button>
+          </div>
+          <p class="st-log-meta" id="stLogsMeta">正在读取日志…</p>
+          <pre class="st-log-view" id="stLogView" tabindex="0" role="log" aria-label="脱敏后的最近运行日志">正在读取日志…</pre>
+        </div>
+      </section>
+    </div>
+    <footer class="st-foot">
+      <span class="st-foot-meta">配置与日志仅保存在本机；日志文件会自动轮转，最多保留约 3 份历史</span>
+      <button class="pill on" id="stDone" type="button">完成</button>
+    </footer>
   </div>
 </div>
 

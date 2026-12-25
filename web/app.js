@@ -84,6 +84,15 @@
     mtHistory: $("#mtHistory"), mtCompressedMeta: $("#mtCompressedMeta"),
     mtConfirm: $("#mtConfirm"), mtConfirmTitle: $("#mtConfirmTitle"), mtConfirmBody: $("#mtConfirmBody"),
     mtConfirmOk: $("#mtConfirmOk"), mtConfirmCancel: $("#mtConfirmCancel"),
+    // 设置与日志
+    stBtn: $("#btnSettings"), stBtnSide: $("#btnSettingsSide"),
+    stModal: $("#settingsModal"), stClose: $("#stClose"), stDone: $("#stDone"),
+    stBody: $("#stBody"), stMsg: $("#stMsg"), stWarn: $("#stWarn"),
+    stConfigSummary: $("#stConfigSummary"),
+    stExportConfig: $("#stExportConfig"), stImportConfig: $("#stImportConfig"),
+    stImportInput: $("#stImportInput"), stResetConfig: $("#stResetConfig"),
+    stLogNotice: $("#stLogNotice"), stLogsRefresh: $("#stLogsRefresh"),
+    stLogsExport: $("#stLogsExport"), stLogsMeta: $("#stLogsMeta"), stLogView: $("#stLogView"),
     // 转码方式
     encBtn: $("#btnEncoder"), encBtnText: $("#encoderBtnText"),
     encPop: $("#encoderPop"), encStatus: $("#encoderStatus"),
@@ -119,6 +128,8 @@
              started: false, rate: 1, timer: null, lastTick: 0, nextTileId: 1 },
     cam: { open: false, data: null, loading: false, saving: false, dirty: false,
            timer: null, prevFocus: null },
+    settings: { open: false, busy: false, logsLoading: false, logsLoaded: false,
+                prevFocus: null, msgTimer: null, warnings: [] },
     fs: { path: "", dirs: [], selected: -1, mode: "root", onPick: null, writable: false, mkdirBusy: false },
     busy: false,
     // 时间轴：view 是当前可见时间窗（秒），支持 1 分钟 ~ 24 小时缩放
@@ -2228,6 +2239,10 @@
         if (e.key === "Escape") closeMtConfirm(false);
         return;
       }
+      if (el.stModal && el.stModal.hidden === false) {
+        if (e.key === "Escape") closeSettings();
+        return;
+      }
       if (el.fsModal.hidden === false) {
         if (e.key === "Escape") closeFolderPicker();
         return;
@@ -3821,6 +3836,380 @@
     };
   }
 
+  /* ----------------------------- 设置与日志 -------------------------- */
+  /* Apple HIG：低频全局设置集中在独立模态窗口，分组呈现；导出/重置/日志操作给出即时状态，
+   * 破坏性重置使用 alertdialog 确认；日志查看与导出均提示已脱敏。 */
+  const ST_LOG_LIMIT = 300;
+
+  function stMsg(text, kind = "") {
+    if (!el.stMsg) return;
+    clearTimeout(S.settings.msgTimer);
+    if (!text) {
+      el.stMsg.hidden = true;
+      el.stMsg.textContent = "";
+      return;
+    }
+    el.stMsg.hidden = false;
+    el.stMsg.textContent = text;
+    el.stMsg.className = "st-msg" + (kind ? ` ${kind}` : "");
+  }
+
+  function stWarnRender(items) {
+    S.settings.warnings = Array.isArray(items) ? items.slice() : [];
+    if (!el.stWarn) return;
+    el.stWarn.textContent = "";
+    if (!S.settings.warnings.length) {
+      el.stWarn.hidden = true;
+      return;
+    }
+    el.stWarn.hidden = false;
+    const title = document.createElement("b");
+    title.textContent = `导入提示（${S.settings.warnings.length}）`;
+    const list = document.createElement("ul");
+    S.settings.warnings.forEach((item) => {
+      const li = document.createElement("li");
+      li.textContent = String(item);
+      list.appendChild(li);
+    });
+    el.stWarn.appendChild(title);
+    el.stWarn.appendChild(list);
+  }
+
+  function stSetBusy(busy) {
+    S.settings.busy = !!busy;
+    [el.stExportConfig, el.stImportConfig, el.stResetConfig, el.stLogsExport,
+      el.stClose, el.stDone].forEach((node) => {
+      if (node) node.disabled = S.settings.busy;
+    });
+    if (el.stLogsRefresh) el.stLogsRefresh.disabled = S.settings.busy || S.settings.logsLoading;
+  }
+
+  function stRenderSummary() {
+    if (!el.stConfigSummary || !S.cfg) return;
+    if (!S.cfg.root) {
+      el.stConfigSummary.textContent = "当前尚未选择录像目录。";
+      return;
+    }
+    const enc = S.cfg.encoder || {};
+    const mode = enc.mode || "auto";
+    const modeLabel = mode === "auto"
+      ? "自动"
+      : ((enc.options || []).find((o) => o.value === mode)?.label || encShort(mode));
+    const stats = S.cfg.stats || {};
+    const linkedCount = (S.cfg.linked_roots || []).length;
+    const camCount = (stats.cameras || []).length;
+    el.stConfigSummary.textContent = `当前录像目录「${S.cfg.name || "已选择"}」 · 活动目录 ${linkedCount} 个 · 摄像头 ${camCount} 个 · 视频转码 ${modeLabel}`;
+  }
+
+  function stFilename(resp, fallback) {
+    const cd = resp.headers.get("Content-Disposition") || resp.headers.get("content-disposition") || "";
+    const m = /filename\*=UTF-8''([^;]+)/i.exec(cd) || /filename="?([^";]+)"?/i.exec(cd);
+    if (!m) return fallback;
+    try { return decodeURIComponent(m[1].trim()); } catch (_) { return m[1].trim() || fallback; }
+  }
+
+  function stDownloadBlob(blob, filename) {
+    const a = document.createElement("a");
+    const href = URL.createObjectURL(blob);
+    a.href = href;
+    a.download = filename;
+    a.style.display = "none";
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => { try { URL.revokeObjectURL(href); } catch (_) {} }, 1000);
+  }
+
+  async function stDownload(path, fallbackName) {
+    const r = await fetch(url(path));
+    if (!r.ok) {
+      let msg = `${r.status} ${r.statusText}`;
+      try { const j = await r.json(); if (j.error) msg = j.error; } catch (_) {}
+      throw new Error(msg);
+    }
+    const blob = await r.blob();
+    stDownloadBlob(blob, stFilename(r, fallbackName));
+  }
+
+  async function stLoadLogs() {
+    if (!el.stLogView || S.settings.logsLoading) return;
+    S.settings.logsLoading = true;
+    if (el.stLogsRefresh) el.stLogsRefresh.disabled = true;
+    if (!S.settings.logsLoaded) {
+      el.stLogView.classList.add("empty");
+      el.stLogView.textContent = "正在读取日志…";
+    }
+    try {
+      const data = await api(`/api/logs?limit=${ST_LOG_LIMIT}`);
+      const lines = Array.isArray(data.lines) ? data.lines : [];
+      const size = humanSize(data.file_size || 0);
+      el.stLogsMeta.textContent = `已脱敏 · 最近 ${lines.length} 条 · 当前日志文件 ${size} · 导出最多保留约 2000 行 / 512 KB`;
+      if (lines.length) {
+        el.stLogView.classList.remove("empty");
+        el.stLogView.textContent = lines.join("\n");
+      } else {
+        el.stLogView.classList.add("empty");
+        el.stLogView.textContent = "暂无日志。执行扫描、播放或维护任务后再点「刷新日志」。";
+      }
+      S.settings.logsLoaded = true;
+    } catch (e) {
+      el.stLogView.classList.add("empty");
+      el.stLogView.textContent = `读取日志失败：${e.message}`;
+      el.stLogsMeta.textContent = "未能读取日志";
+    } finally {
+      S.settings.logsLoading = false;
+      if (el.stLogsRefresh) el.stLogsRefresh.disabled = S.settings.busy;
+    }
+  }
+
+  async function stExportConfig() {
+    if (S.settings.busy) return;
+    stSetBusy(true);
+    stMsg("正在生成配置文件…");
+    try {
+      await stDownload("/api/config/export", "cam-viewer-config.json");
+      stMsg("已导出配置文件。文件内含本地文件夹路径，请妥善保管。", "ok");
+    } catch (e) {
+      stMsg(`导出配置失败：${e.message}`, "err");
+    } finally {
+      stSetBusy(false);
+    }
+  }
+
+  async function stExportLogs() {
+    if (S.settings.busy) return;
+    stSetBusy(true);
+    stMsg("正在导出脱敏日志…");
+    try {
+      await stDownload("/api/logs/export", "cam-viewer-logs.txt");
+      stMsg("已导出脱敏日志，可用于分析问题。", "ok");
+    } catch (e) {
+      stMsg(`导出日志失败：${e.message}`, "err");
+    } finally {
+      stSetBusy(false);
+      if (S.settings.open) stLoadLogs();
+    }
+  }
+
+  function stResetLibraryView(text) {
+    resetPlayer();
+    S.days = [];
+    S.blocks = [];
+    S.gapPos = null;
+    S.tlPos = 0;
+    el.days.innerHTML = "";
+    el.daysEmpty.hidden = true;
+    el.filterCount.textContent = "共 0 天";
+    el.tlClock.textContent = "--:--:--";
+    el.tlGap.textContent = "";
+    idleHint(text || "点击 ▶ 开始回放");
+  }
+
+  async function stWaitScanAndLoad() {
+    let last = -1;
+    while (true) {
+      let st;
+      try {
+        st = await api("/api/scan");
+      } catch (_) {
+        await sleep(800);
+        continue;
+      }
+      if (st.scanning) {
+        const n = (st.stats && st.stats.progress) || 0;
+        if (n !== last) {
+          last = n;
+          loading(`正在扫描目录… 已读取 ${n.toLocaleString()} 项`);
+        } else {
+          loading("正在扫描目录…");
+        }
+        await sleep(500);
+        continue;
+      }
+      break;
+    }
+    try {
+      S.cfg = await api("/api/config");
+    } catch (e) {
+      toast(`读取配置失败：${e.message}`, 4000);
+      return;
+    }
+    ensureCurrentCamera();
+    renderStats();
+    await stLoadLibraryFromCfg();
+  }
+
+  async function stLoadLibraryFromCfg() {
+    if (!S.cfg.root) {
+      stResetLibraryView("当前未选择录像目录，请点左下角「设置绑定目录」选择录像文件夹。");
+      return;
+    }
+    const stats = S.cfg.stats || {};
+    if (!stats.files) {
+      stResetLibraryView("这个文件夹里没有找到录像");
+      return;
+    }
+    resetPlayer();
+    await loadDays();
+    if (!S.settings.open) maybePromptCameraChoice();
+  }
+
+  async function stReloadAfterConfig() {
+    try { if (multiActive()) multiClose(); } catch (_) {}
+    S.camCur = null;
+    S.mt.camera = "";
+    S.mt.plans = {};
+    try {
+      S.cfg = await api("/api/config");
+      ensureCurrentCamera();
+      renderStats();
+      if (S.cfg.scanning) {
+        stResetLibraryView("正在扫描录像目录…");
+        await stWaitScanAndLoad();
+      } else {
+        await stLoadLibraryFromCfg();
+      }
+    } catch (e) {
+      toast(`刷新界面失败：${e.message}`, 4000);
+    } finally {
+      stRenderSummary();
+      if (S.settings.open) stLoadLogs();
+    }
+  }
+
+  async function stOnImportFile(e) {
+    const input = e.target;
+    const file = input.files && input.files[0];
+    input.value = "";
+    if (!file || S.settings.busy) return;
+    if (file.size > 1024 * 1024) {
+      stMsg("导入失败：配置文件不能超过 1 MB。", "err");
+      return;
+    }
+    let payload;
+    try {
+      payload = JSON.parse(await file.text());
+    } catch (_) {
+      stMsg("导入失败：文件不是有效的 JSON 配置文件。", "err");
+      return;
+    }
+    if (!payload || typeof payload !== "object" || Array.isArray(payload) ||
+        payload.app !== "cam-viewer" || payload.type !== "config" ||
+        !payload.config || typeof payload.config !== "object") {
+      stMsg("导入失败：文件内容不是摄像头回放台配置文件。", "err");
+      return;
+    }
+    const ok = await confirmMt({
+      title: "导入配置？",
+      message: "导入会覆盖当前的录像目录、活动目录、摄像头绑定、转码方式与录像维护设置。\n\n磁盘上的录像、播放缓存、日志和维护历史不会被删除。",
+      okLabel: "导入配置",
+    });
+    if (!ok) return;
+    stSetBusy(true);
+    stMsg("正在导入配置并应用…");
+    try {
+      const res = await api("/api/config/import", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      const warnings = Array.isArray(res.warnings) ? res.warnings : [];
+      stWarnRender(warnings);
+      const wc = warnings.length;
+      stMsg(wc ? `已导入配置，有 ${wc} 条提示；正在刷新录像库…` : "已导入配置，正在刷新录像库…");
+      await stReloadAfterConfig();
+      if (S.settings.open) {
+        if (res.scanning) {
+          stMsg(wc ? `已导入配置，${wc} 条提示已列在上方；录像库已刷新。` : "已导入配置，录像库已刷新。", wc ? "" : "ok");
+        } else {
+          stMsg(wc ? `已导入配置，${wc} 条提示已列在上方。` : "已导入配置。", wc ? "" : "ok");
+        }
+      }
+    } catch (err) {
+      stMsg(`导入失败：${err.message}`, "err");
+    } finally {
+      stSetBusy(false);
+    }
+  }
+
+  async function stResetConfig() {
+    if (S.settings.busy) return;
+    const ok = await confirmMt({
+      title: "重置配置？",
+      message: "将清空录像目录、最近目录、活动目录和摄像头绑定，转码方式恢复为「自动」，录像维护恢复默认关闭。\n\n磁盘上的录像、播放缓存、日志、维护历史与压缩统计都会保留。",
+      okLabel: "重置配置",
+      danger: true,
+    });
+    if (!ok) return;
+    stSetBusy(true);
+    stMsg("正在重置配置…");
+    try {
+      await api("/api/config/reset", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ confirm: true }),
+      });
+      stWarnRender([]);
+      stMsg("正在刷新录像库…");
+      await stReloadAfterConfig();
+      if (S.settings.open) stMsg("配置已重置为默认值；录像文件、日志与维护历史未受影响。", "ok");
+      if (S.mt.open) refreshMt(true);
+    } catch (e) {
+      stMsg(`重置失败：${e.message}`, "err");
+    } finally {
+      stSetBusy(false);
+    }
+  }
+
+  async function openSettings() {
+    if (!el.stModal || S.settings.open) return;
+    S.settings.open = true;
+    S.settings.prevFocus = document.activeElement;
+    S.settings.logsLoaded = false;
+    el.side.classList.remove("open");
+    el.stModal.hidden = false;
+    stMsg("");
+    stWarnRender([]);
+    stSetBusy(false);
+    stRenderSummary();
+    el.stLogView.classList.add("empty");
+    el.stLogView.textContent = "正在读取日志…";
+    el.stLogsMeta.textContent = "正在读取日志…";
+    await stLoadLogs();
+    setTimeout(() => { try { el.stClose.focus(); } catch (_) {} }, 40);
+  }
+
+  function closeSettings() {
+    if (!S.settings.open || S.settings.busy) return;
+    S.settings.open = false;
+    clearTimeout(S.settings.msgTimer);
+    el.stModal.hidden = true;
+    if (S.settings.prevFocus && S.settings.prevFocus.focus) {
+      try { S.settings.prevFocus.focus(); } catch (_) {}
+    }
+  }
+
+  function bindSettings() {
+    if (!el.stModal) return;
+    el.stBtn.onclick = openSettings;
+    el.stBtnSide.onclick = openSettings;
+    el.stClose.onclick = closeSettings;
+    el.stDone.onclick = closeSettings;
+    el.stModal.addEventListener("click", (e) => {
+      if (e.target === el.stModal) closeSettings();
+    });
+    el.stExportConfig.onclick = stExportConfig;
+    el.stImportConfig.onclick = () => {
+      if (S.settings.busy) return;
+      el.stImportInput.value = "";
+      el.stImportInput.click();
+    };
+    el.stImportInput.addEventListener("change", stOnImportFile);
+    el.stResetConfig.onclick = stResetConfig;
+    el.stLogsRefresh.onclick = () => stLoadLogs();
+    el.stLogsExport.onclick = stExportLogs;
+  }
+
   /* ----------------------------- 多画面回放 -------------------------- */
   /* 主播放区直接切分成多个摄像头画面（同一页面，不是弹窗/新窗口）：
    * - 底部主时间轴及底部播放、前后段、±10 秒、倍速统一控制所有画面；
@@ -4933,6 +5322,7 @@
   bindFilter();
   bindFolder();
   bindMaintenance();
+  bindSettings();
   bindCameras();
   bindMulti();
   initTimeline();
@@ -4946,5 +5336,6 @@
     S, seekTo, startSeg, currentAbs, selectDay, positionEmpty,
     zoomIn, zoomOut, fitDay, setView, tlXToSec,
     openFolderPicker, fsGoto, applyFilter, pollScan, setEncoderMode, openMaintenance,
+    openSettings, stLoadLogs, stResetConfig, stReloadAfterConfig,
   };
 })();

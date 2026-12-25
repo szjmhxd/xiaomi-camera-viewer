@@ -3285,6 +3285,9 @@
   }
 
   function camRenderScanning() {
+    if (el.camAddRoot) {
+      el.camAddRoot.textContent = S.cfg && S.cfg.root ? "＋ 添加活动目录" : "选择录像目录";
+    }
     if (el.camRoots) el.camRoots.innerHTML = `<div class="cam-empty">正在扫描已授权的录像目录…</div>`;
     if (el.camFolders) el.camFolders.innerHTML = `<div class="cam-empty">扫描完成后会列出每个含录像的文件夹，请稍候…</div>`;
     if (el.camPreview) el.camPreview.innerHTML = "";
@@ -3318,6 +3321,9 @@
     const data = S.cam.data;
     if (!data) return;
     const roots = data.roots || [];
+    if (el.camAddRoot) {
+      el.camAddRoot.textContent = roots.length ? "＋ 添加活动目录" : "选择录像目录";
+    }
     el.camRoots.innerHTML = roots.length ? roots.map((r) => {
       const linked = r.kind === "linked";
       const archive = linked && !!r.archive;
@@ -3337,7 +3343,7 @@
           ? `<button class="pill" type="button" data-cam-unlink="${esc(r.path)}">移除目录</button>`
           : `<button class="pill" type="button" data-cam-change-root="1">更换主目录</button>`}
       </div>`;
-    }).join("") : `<div class="cam-empty">还没有可用的录像目录</div>`;
+    }).join("") : `<div class="cam-empty">还没有可用的录像目录，请点下方「选择录像目录」；添加后可继续添加更多活动目录</div>`;
     el.camRoots.querySelectorAll("[data-cam-unlink]").forEach((btn) => {
       btn.onclick = () => camUnlinkRoot(btn.dataset.camUnlink);
     });
@@ -3550,12 +3556,15 @@
 
   function camChangeRoot() {
     if (camBusy()) return;
-    openFolderPicker("选择整个软件要使用的录像主目录（主活动目录），选好后会重新扫描；已添加的其他活动目录和归档目录会保留", {
+    const hadRoot = !!(S.cfg && S.cfg.root);
+    openFolderPicker(hadRoot
+      ? "选择整个软件要使用的录像主目录（主活动目录），选好后会重新扫描；已添加的其他活动目录和归档目录会保留"
+      : "选择整个软件要使用的录像目录，选好后会作为主活动目录并重新扫描", {
       mode: "root",
       initial: (S.cfg && S.cfg.root) || "",
       onPick: async (path) => {
         S.cam.saving = true;
-        camMsg("正在更换活动目录并重新扫描录像库…");
+        camMsg(hadRoot ? "正在更换活动目录并重新扫描录像库…" : "正在设置录像目录并重新扫描录像库…");
         syncCamButtons();
         try {
           await api(`/api/fs/open?path=${encodeURIComponent(path)}`);
@@ -3569,11 +3578,13 @@
           if (S.cam.open) await camLoad(true);
           await reloadAfterMaintenance();
           if (S.mt.open) refreshMt(true);
-          camMsg("已更换活动目录。请在第 ② 步确认这些文件夹分别属于哪个摄像头，改完点「保存绑定」", "ok");
-          toast("活动目录已更换，录像库已刷新");
+          camMsg(hadRoot
+            ? "已更换活动目录。请在第 ② 步确认这些文件夹分别属于哪个摄像头，改完点「保存绑定」"
+            : "已选择录像目录。请在第 ② 步确认这些文件夹分别属于哪个摄像头，改完点「保存绑定」", "ok");
+          toast(hadRoot ? "活动目录已更换，录像库已刷新" : "录像目录已选择，录像库已刷新");
         } catch (e) {
-          camMsg(`更换活动目录失败：${e.message}`, "err");
-          toast(`更换活动目录失败：${e.message}`, 4000);
+          camMsg(`${hadRoot ? "更换活动目录" : "选择录像目录"}失败：${e.message}`, "err");
+          toast(`${hadRoot ? "更换活动目录" : "选择录像目录"}失败：${e.message}`, 4000);
         } finally {
           S.cam.saving = false;
           syncCamButtons();
@@ -3583,6 +3594,10 @@
   }
 
   function camAddRoot() {
+    if (!(S.cfg && S.cfg.root)) {
+      camChangeRoot();
+      return;
+    }
     openFolderPicker("选择要添加的活动录像目录（可添加多个；可以直接选某个摄像头文件夹，也可以选总目录下的归档文件夹；查看目录可只读）", {
       mode: "link",
       initial: (S.cfg && S.cfg.root) || "",

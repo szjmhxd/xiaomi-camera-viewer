@@ -173,17 +173,24 @@
       <p class="mi-tip">点按或拖动时间轴定位，空档同样可以选<br>双指捏合 / 滚轮缩放时间轴，精确定位到秒</p>
     </section>
 
-    <section class="timeline-wrap" aria-label="录像时间轴">
+    <section class="timeline-wrap" id="timelineWrap" aria-label="录像时间轴">
+      <div class="tl-resize" id="tlResize" role="separator" aria-orientation="horizontal" aria-label="拖动调整时间轴高度"
+           aria-valuemin="44" aria-valuemax="360" aria-valuenow="64" tabindex="0" title="上下拖动调整时间轴高度（双击恢复默认）"><span></span></div>
       <div class="tl-head">
         <div class="tl-now">
           <div class="tl-clock" id="tlClock">--:--:--</div>
           <div class="tl-gap" id="tlGap">选择录像开始回放</div>
         </div>
-        <div class="tl-tools" role="group" aria-label="时间轴缩放">
+        <div class="tl-tools" role="group" aria-label="时间轴缩放与显示">
           <button class="tl-btn" id="tlZoomOut" type="button" title="缩小时间轴 (−)" aria-label="缩小时间轴">−</button>
           <button class="tl-span" id="tlZoomLabel" type="button" title="点击恢复全天视图">24 小时</button>
           <button class="tl-btn" id="tlZoomIn" type="button" title="放大时间轴 (+)" aria-label="放大时间轴">＋</button>
           <button class="tl-btn tl-fit" id="tlFit" type="button" title="显示全天 (0)" aria-label="显示全天">全天</button>
+          <button class="tl-btn tl-collapse" id="tlCollapse" type="button" title="收起时间轴节省空间" aria-label="收起时间轴"
+                  aria-expanded="true" aria-controls="timeline">
+            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor"
+                 stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 15 6-6 6 6"/></svg>
+          </button>
         </div>
       </div>
 
@@ -444,14 +451,14 @@
           <button class="pill" id="mtMigratePick" type="button">选择目录</button>
         </div>
         <p class="mt-tip" id="mtMigrateLayout">&lt;目标&gt;/{camera}/{date_us}/{date_us}_{time}.mp4</p>
-        <p class="mt-tip mt-tpl-help">可用变量：<code>{camera}</code> 摄像头名 · <code>{date}</code> 2026-12-25 · <code>{date_us}</code> 2026_12_25 · <code>{time}</code> 14_30_00（按小时合并时为 14_00_00）· <code>{hour}</code> 14 · <code>{minute}</code> 30 · <code>{second}</code> 00 · <code>{orig}</code> 原文件名（不含扩展名）· <code>{start}</code> 时间戳。默认每天一个文件夹，文件名形如 <code>2026_12_25_14_30_00.mp4</code>。只能选择飞牛授权且具有读写权限的目录；不能与当前录像目录或已关联目录相同或互相嵌套。最近 2 分钟内仍在写入的文件会自动跳过。按小时合并迁移完成后，回滚会把合并后的整段文件恢复到原目录（不会拆回逐分钟原文件）。</p>
+        <p class="mt-tip mt-tpl-help">可用变量：<code>{camera}</code> 摄像头名 · <code>{date}</code> 2026-12-25 · <code>{date_us}</code> 2026_12_25 · <code>{time}</code> 14_30_00（按小时合并时为 14_00_00）· <code>{hour}</code> 14 · <code>{minute}</code> 30 · <code>{second}</code> 00 · <code>{orig}</code> 原文件名（不含扩展名）· <code>{start}</code> 时间戳。默认每天一个文件夹，文件名形如 <code>2026_12_25_14_30_00.mp4</code>。只能选择飞牛授权且具有读写权限的目录；目标目录不能与摄像头实际的录像文件夹（如 客厅、xiaomi_camera_videos）相同或互相嵌套，但可以与查看录像总目录下的摄像头文件夹同级（例如总目录里新建的归档文件夹）。最近 2 分钟内仍在写入的文件会自动跳过。按小时合并迁移完成后，回滚会把合并后的整段文件恢复到原目录（不会拆回逐分钟原文件）。</p>
         <div class="mt-actions">
           <button class="pill" id="mtMigratePreview" type="button">预览迁移清单</button>
           <button class="pill on" id="mtMigrateRun" type="button" disabled>开始迁移</button>
         </div>
         <div class="mt-plan" id="mtMigratePlan"></div>
-        <div class="mt-sec-head"><span>关联目录与摄像头归属</span><span class="mt-sec-note">在独立设置界面中确认</span></div>
-        <div class="mt-tip">关联目录、把多个文件夹归为同一个摄像头等设置已移到单独的「目录与摄像头」界面：扫描后可以逐个确认每个文件夹归哪个摄像头。</div>
+        <div class="mt-sec-head"><span>录像目录与摄像头归属</span><span class="mt-sec-note">在独立设置界面中确认</span></div>
+        <div class="mt-tip">活动录像目录（可添加多个）、把多个文件夹归为同一个摄像头等设置已移到单独的「目录与摄像头」界面：扫描后可以逐个确认每个文件夹归哪个摄像头。</div>
         <div class="mt-actions">
           <button class="pill" id="mtOpenCameras" type="button">打开目录与摄像头设置</button>
         </div>
@@ -473,17 +480,17 @@
     <header class="cam-head">
       <div class="cam-head-txt">
         <h3 id="camTitle">目录与摄像头</h3>
-        <p class="cam-lead">按两步设置：先选择要查看的录像目录（活动目录 + 可选的关联目录），再确认这些目录里的文件夹分别归到哪个摄像头。填写相同名称即合并为同一个摄像头。</p>
+        <p class="cam-lead">按两步设置：先选择要查看的录像目录（可同时添加多个活动目录，也可以直接添加某个摄像头文件夹），再确认这些目录里的文件夹分别归到哪个摄像头。填写相同名称即合并为同一个摄像头。</p>
       </div>
       <button class="icon-btn" id="camClose" type="button" title="关闭" aria-label="关闭目录与摄像头设置">✕</button>
     </header>
     <div class="cam-msg" id="camMsg" role="status" aria-live="polite" hidden></div>
     <div class="cam-body" id="camBody">
       <section class="cam-sec">
-        <div class="cam-sec-head"><span>① 选择要查看的录像目录</span><span class="cam-sec-note">活动目录可只读；关联目录需可写</span></div>
+        <div class="cam-sec-head"><span>① 选择要查看的录像目录</span><span class="cam-sec-note" id="camRootNote">可添加多个活动目录；查看目录可只读，迁移目标需可写</span></div>
         <div class="cam-roots" id="camRoots"></div>
         <div class="cam-actions">
-          <button class="pill" id="camAddRoot" type="button">添加关联目录</button>
+          <button class="pill" id="camAddRoot" type="button">＋ 添加活动目录</button>
           <button class="pill" id="camRescan" type="button">重新扫描</button>
         </div>
       </section>

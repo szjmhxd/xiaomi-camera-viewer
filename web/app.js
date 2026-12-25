@@ -23,6 +23,7 @@
     overviewCanvas: $("#tlOverviewCanvas"), tlWindow: $("#tlWindow"),
     cursor: $("#tlCursor"), hover: $("#tlHover"),
     tlClock: $("#tlClock"), tlGap: $("#tlGap"), tlScale: $("#tlScale"),
+    tlWrap: $("#timelineWrap"), tlResize: $("#tlResize"), tlCollapse: $("#tlCollapse"),
     tlZoomIn: $("#tlZoomIn"), tlZoomOut: $("#tlZoomOut"),
     tlZoomLabel: $("#tlZoomLabel"), tlFit: $("#tlFit"),
     jump: $("#jumpTime"),
@@ -124,6 +125,7 @@
     view: { s: 0, e: DAY },
     tlPos: 0,         // 游标所在绝对秒（空档处也可停留）
     gapPos: null,     // 游标停在无录像空档时的绝对秒；位于片段内时为 null
+    tlCollapsed: false, tlHeight: null, // 时间轴是否收起 / 用户拖动后的高度（px）
   };
 
   /* ----------------------------- 小工具 ----------------------------- */
@@ -934,10 +936,33 @@
     return 86400;
   }
 
+  const TL_MIN_H = 44, TL_MAX_H = 360, TL_DEFAULT_H = 64;
+  const TL_FONT = "-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'PingFang SC', 'Microsoft YaHei UI', system-ui, sans-serif";
+  const TL_CURSOR_COLOR = "#ffd60a";
+
+  function tlHasData() {
+    return multiActive() ? S.multi.allSegs.length > 0 : S.segs.length > 0;
+  }
+
+  // 多画面底部时间轴左侧留出摄像头名标签区，窄屏收窄
+  function tlLanePad(width) {
+    if (!multiActive()) return 0;
+    return width < 520 ? 58 : 72;
+  }
+
   function tlXToSec(clientX) {
     const r = el.tl.getBoundingClientRect();
-    const frac = clamp((clientX - r.left) / Math.max(1, r.width), 0, 1);
+    const pad = S.tlCollapsed ? 0 : tlLanePad(r.width);
+    const frac = clamp((clientX - r.left - pad) / Math.max(1, r.width - pad), 0, 1);
     return S.view.s + frac * viewSpan();
+  }
+
+  function tlSecToXY(T) {
+    const width = el.tl.clientWidth || 1;
+    const pad = S.tlCollapsed ? 0 : tlLanePad(width);
+    const trackW = Math.max(1, width - pad);
+    const frac = clamp((T - S.view.s) / viewSpan(), 0, 1);
+    return { x: pad + frac * trackW, pad, trackW, width };
   }
 
   function setView(start, span) {
@@ -946,7 +971,7 @@
     S.view = { s: start, e: start + span };
     drawTimeline();
     updateZoomUi();
-    paintCursor(S.tlPos || currentAbs());
+    paintCursor(multiActive() ? S.multi.time : (S.tlPos || currentAbs()));
   }
 
   function currentAnchor() {
@@ -957,7 +982,7 @@
 
   function zoomToSpan(targetSpan, anchor) {
     targetSpan = clamp(targetSpan, MIN_SPAN, DAY);
-    if (anchor == null || !isFinite(anchor)) anchor = currentAnchor();
+    if (anchor == null || !isFinite(anchor)) anchor = multiActive() ? S.multi.time : currentAnchor();
     const span = viewSpan();
     const ratio = clamp((anchor - S.view.s) / (span || DAY), 0, 1);
     setView(anchor - ratio * targetSpan, targetSpan);
@@ -991,6 +1016,7 @@
   function drawOverview() {
     const cv = el.overviewCanvas;
     if (!cv || !el.overview || el.overview.hidden) return;
+    if (S.tlCollapsed) return;
     const rect = el.overview.getBoundingClientRect();
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
     const w = Math.max(1, Math.round(rect.width * dpr));
@@ -1020,20 +1046,36 @@
   function renderScale() {
     if (!el.tlScale) return;
     const span = viewSpan();
+    const width = el.tl.clientWidth || 800;
+    const pad = multiActive() ? tlLanePad(width) : 0;
+    const trackW = Math.max(1, width - pad);
     const step = pickTickStep(span);
     const first = Math.ceil(S.view.s / step) * step;
-    const minGap = (el.tl.clientWidth || 800) < 520 ? 17 : 9;
+    const narrow = width < 520;
+    const labelW = narrow ? 30 : 36, gap = narrow ? 6 : 8;
     const marks = [];
-    let lastPct = -999;
+    let lastRight = -Infinity;
     for (let t = first; t <= S.view.e + 0.001; t += step) {
       if (t < 0 || t > DAY) continue;
-      const pct = ((t - S.view.s) / span) * 100;
-      if (pct - lastPct < minGap) continue;
-      lastPct = pct;
-      const cls = pct < 4 ? ' class="edge-start"' : pct > 96 ? ' class="edge-end"' : "";
-      marks.push(`<span${cls} style="left:${pct.toFixed(2)}%">${hm(t)}</span>`);
+      const px = pad + ((t - S.view.s) / span) * trackW;
+      const edgeStart = px < pad + 22;
+      const edgeEnd = px > width - 22;
+      let left, right, cls = "";
+      if (edgeStart) { left = px; right = px + labelW; cls = ' class="edge-start"'; }
+      else if (edgeEnd) { left = px - labelW; right = px; cls = ' class="edge-end"'; }
+      else { left = px - labelW / 2; right = px + labelW / 2; }
+      if (left < lastRight + gap) {
+        if (!edgeEnd) continue;
+        // 最右侧的整点标签优先保留：与上一刻度重叠时先去掉上一刻度
+        while (marks.length && !marks[marks.length - 1].edgeStart && marks[marks.length - 1].right + gap > left) marks.pop();
+        lastRight = marks.length ? marks[marks.length - 1].right : -Infinity;
+        if (left < lastRight + gap) continue;
+      }
+      const pct = (px / width) * 100;
+      marks.push({ left, right, edgeStart, html: `<span${cls} style="left:${pct.toFixed(2)}%">${hm(t)}</span>` });
+      lastRight = right;
     }
-    el.tlScale.innerHTML = marks.join("");
+    el.tlScale.innerHTML = marks.map((m) => m.html).join("");
   }
 
   function updateZoomUi() {
@@ -1042,12 +1084,26 @@
     if (el.tlZoomIn) el.tlZoomIn.disabled = span <= MIN_SPAN + 0.5;
     if (el.tlZoomOut) el.tlZoomOut.disabled = span >= DAY - 0.5;
     if (el.tlFit) el.tlFit.disabled = span >= DAY - 0.5;
-    if (el.overview) el.overview.hidden = span >= DAY - 0.5;
+    if (el.overview) el.overview.hidden = S.tlCollapsed || span >= DAY - 0.5;
     renderScale();
     drawOverview();
   }
 
+  // 合并相邻片段（间隔 ≤2 秒视为连续），缓存与未缓存分开，缓存过的更亮
+  function mergeTlBlocks(segs) {
+    const blocks = [];
+    let cur = null;
+    for (const s of segs) {
+      const e = s.s + s.t;
+      const cached = !!s.cached;
+      if (cur && cur.cached === cached && s.s - cur.e <= 2) cur.e = Math.max(cur.e, e);
+      else { cur = { b: s.s, e, cached }; blocks.push(cur); }
+    }
+    return blocks;
+  }
+
   function drawTimeline() {
+    if (S.tlCollapsed) return;
     const cv = el.canvas;
     const rect = el.tl.getBoundingClientRect();
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
@@ -1060,39 +1116,85 @@
     const cTrack = cssVar("--track", "#e9e9ee");
     const cLine = cssVar("--track-line", "rgba(60,60,67,.14)");
     const cAccent = cssVar("--accent", "#007aff");
+    const cText = cssVar("--txt-dim", "#3c3c43");
+
+    const multi = multiActive();
+    const lanes = multi ? multiLanes() : null;
+    const padCss = multi ? tlLanePad(rect.width) : 0;
+    const pad = Math.round(padCss * dpr);
+    const trackW = Math.max(1, w - pad);
 
     g.fillStyle = cTrack;
     g.fillRect(0, 0, w, h);
 
     const span = viewSpan();
-    const per = w / span;
+    const per = trackW / span;
     const step = pickTickStep(span);
     const firstTick = Math.ceil(S.view.s / step) * step;
     g.strokeStyle = cLine;
     g.lineWidth = Math.max(1, dpr * 0.5);
     for (let t = firstTick; t <= S.view.e + 0.001; t += step) {
-      const x = Math.round((t - S.view.s) * per) + 0.5;
+      const x = Math.round(pad + (t - S.view.s) * per) + 0.5;
       g.beginPath(); g.moveTo(x, 0); g.lineTo(x, h); g.stroke();
     }
-    const segs = tlSegs();
-    if (!segs.length) { S.blocks = []; drawOverview(); return; }
 
-    // 合并相邻片段（间隔 ≤2 秒视为连续），避免 1 分钟碎片画成一条细线。
-    // 已缓存与未缓存的块用不同透明度：缓存过的更亮，一眼能看出哪些能秒开。
-    const blocks = [];
-    let cur = null;
-    for (const s of segs) {
-      const e = s.s + s.t;
-      const cached = !!s.cached;
-      if (cur && cur.cached === cached && s.s - cur.e <= 2) cur.e = Math.max(cur.e, e);
-      else { cur = { b: s.s, e, cached }; blocks.push(cur); }
+    const segs = tlSegs();
+    if (multi) S.blocks = mergeTlBlocks(S.multi.allSegs);
+    else S.blocks = segs.length ? mergeTlBlocks(segs) : [];
+
+    if (multi && lanes.length) {
+      // 多画面：每个摄像头一条泳道，共享缩放与时间窗，方便比对哪路在哪个时段有录像
+      const padY = Math.max(3 * dpr, Math.round(h * 0.06));
+      const laneH = (h - padY * 2) / lanes.length;
+      lanes.forEach((lane, li) => {
+        const y0 = padY + li * laneH;
+        if (li > 0) {
+          g.strokeStyle = cLine;
+          g.beginPath(); g.moveTo(0, Math.round(y0) + 0.5); g.lineTo(w, Math.round(y0) + 0.5); g.stroke();
+        }
+        // 左侧摄像头名标签
+        const fs = Math.max(9, Math.min(12, (laneH / dpr) * 0.62)) * dpr;
+        g.font = `600 ${fs.toFixed(1)}px ${TL_FONT}`;
+        g.fillStyle = cText;
+        g.textAlign = "left";
+        g.textBaseline = "middle";
+        let label = String(lane.cam || "");
+        const maxLabelW = Math.max(12 * dpr, pad - 12 * dpr);
+        if (g.measureText(label).width > maxLabelW) {
+          while (label.length > 1 && g.measureText(label + "…").width > maxLabelW) label = label.slice(0, -1);
+          label += "…";
+        }
+        g.fillText(label, 8 * dpr, y0 + laneH / 2);
+        // 录像块
+        const blocks = mergeTlBlocks(lane.segs);
+        const bh = Math.max(4 * dpr, Math.min(laneH * 0.58, 15 * dpr));
+        const y = y0 + (laneH - bh) / 2;
+        for (const blk of blocks) {
+          if (blk.e < S.view.s || blk.b > S.view.e) continue;
+          const x = Math.max(pad, pad + (blk.b - S.view.s) * per);
+          const xe = Math.min(w, pad + (blk.e - S.view.s) * per);
+          const bw = Math.max(2.5 * dpr, xe - x);
+          g.fillStyle = cAccent;
+          g.globalAlpha = blk.cached ? 0.95 : 0.45;
+          g.beginPath();
+          const rad = Math.min(3 * dpr, bw / 2, bh / 2);
+          if (g.roundRect) g.roundRect(x, y, bw, bh, rad);
+          else g.rect(x, y, bw, bh);
+          g.fill();
+        }
+        g.globalAlpha = 1;
+      });
+      drawOverview();
+      multiDrawAllMinis();
+      return;
     }
-    S.blocks = blocks;
+
+    if (!segs.length) { drawOverview(); return; }
 
     const y = Math.round(h * 0.24);
     const bh = Math.round(h * 0.52);
     g.fillStyle = cAccent;
-    for (const blk of blocks) {
+    for (const blk of S.blocks) {
       if (blk.e < S.view.s || blk.b > S.view.e) continue;
       const x = Math.max(0, (blk.b - S.view.s) * per);
       const xe = Math.min(w, (blk.e - S.view.s) * per);
@@ -1109,14 +1211,14 @@
   }
 
   function paintCursor(absSec) {
-    const w = el.tl.clientWidth;
+    if (S.tlCollapsed) { el.cursor.hidden = true; return; }
     const span = viewSpan();
     if (absSec < S.view.s || absSec > S.view.e) {
       el.cursor.hidden = true;
       return;
     }
     el.cursor.hidden = false;
-    const x = clamp(((absSec - S.view.s) / span) * w, 0, w);
+    const { x } = tlSecToXY(absSec);
     el.cursor.style.transform = `translateX(${x}px)`;
     el.tl.setAttribute("aria-valuenow", String(Math.round(absSec)));
   }
@@ -1134,12 +1236,25 @@
     function showHover(clientX) {
       const r = el.tl.getBoundingClientRect();
       const T = tlXToSec(clientX);
-      const has = indexAt(T) >= 0;
-      const px = clamp(clientX - r.left, 42, Math.max(42, r.width - 42));
-      el.hover.style.left = `${px}px`;
+      const pad = multiActive() ? tlLanePad(r.width) : 0;
+      const frac = clamp((T - S.view.s) / viewSpan(), 0, 1);
+      const px = pad + frac * Math.max(1, r.width - pad);
+      const minX = Math.min(pad + 46, r.width / 2);
+      const maxX = Math.max(r.width - 46, r.width / 2);
+      el.hover.style.left = `${clamp(px, minX, maxX)}px`;
       el.hover.classList.add("show");
-      el.hover.innerHTML =
-        `<b>${hms(T)}</b><span class="tl-hover-tag${has ? "" : " off"}">${has ? "有录像" : "无录像"}</span>`;
+      if (multiActive()) {
+        const lanes = multiLanes();
+        const avail = lanes.map((l) => ({ cam: l.cam, ok: multiIndexAt(l.segs, T) >= 0 }));
+        const has = avail.some((a) => a.ok);
+        const shown = avail.slice(0, 3).map((a) => `${esc(a.cam)}${a.ok ? " 有" : " 无"}`).join(" · ")
+          + (avail.length > 3 ? ` · +${avail.length - 3}` : "");
+        el.hover.innerHTML = `<b>${hms(T)}</b><span class="tl-hover-tag${has ? "" : " off"}">${shown}</span>`;
+      } else {
+        const has = indexAt(T) >= 0;
+        el.hover.innerHTML =
+          `<b>${hms(T)}</b><span class="tl-hover-tag${has ? "" : " off"}">${has ? "有录像" : "无录像"}</span>`;
+      }
     }
 
     function commitScrub(T) {
@@ -1150,7 +1265,7 @@
     }
 
     el.tl.addEventListener("pointerdown", (e) => {
-      if (!S.segs.length) return;
+      if (!tlHasData()) return;
       if (e.button === 1 || (e.button === 0 && e.shiftKey)) {
         drag = { mode: "pan", pointerId: e.pointerId, startX: e.clientX, view: { ...S.view } };
         el.tl.classList.add("panning");
@@ -1180,7 +1295,7 @@
     });
 
     el.tl.addEventListener("pointermove", (e) => {
-      if (!S.segs.length) return;
+      if (!tlHasData()) return;
       if (active.has(e.pointerId)) active.set(e.pointerId, e);
       if (pinch && active.size >= 2) {
         const pts = [...active.values()];
@@ -1195,8 +1310,9 @@
       if (drag.pointerId !== e.pointerId) return;
       if (drag.mode === "pan") {
         const r = el.tl.getBoundingClientRect();
+        const pad = multiActive() ? tlLanePad(r.width) : 0;
         const dx = e.clientX - drag.startX;
-        const shift = -(dx / Math.max(1, r.width)) * (drag.view.e - drag.view.s);
+        const shift = -(dx / Math.max(1, r.width - pad)) * (drag.view.e - drag.view.s);
         setView(drag.view.s + shift, drag.view.e - drag.view.s);
         return;
       }
@@ -1232,18 +1348,19 @@
     });
 
     el.tl.addEventListener("dblclick", (e) => {
-      if (!S.segs.length) return;
+      if (!tlHasData()) return;
       e.preventDefault();
       if (viewSpan() <= MIN_SPAN + 0.5) fitDay();
       else zoomIn(tlXToSec(e.clientX));
     });
 
     el.tl.addEventListener("wheel", (e) => {
-      if (!S.segs.length) return;
+      if (!tlHasData()) return;
       e.preventDefault();
       const r = el.tl.getBoundingClientRect();
       if (Math.abs(e.deltaX) > Math.abs(e.deltaY)) {
-        const shift = (e.deltaX / Math.max(1, r.width)) * viewSpan();
+        const pad = multiActive() ? tlLanePad(r.width) : 0;
+        const shift = (e.deltaX / Math.max(1, r.width - pad)) * viewSpan();
         setView(S.view.s + shift, viewSpan());
         return;
       }
@@ -1253,7 +1370,7 @@
     }, { passive: false });
 
     el.tl.addEventListener("keydown", (e) => {
-      if (!S.segs.length) return;
+      if (!tlHasData()) return;
       const k = e.key;
       if (k === "+" || k === "=") { e.preventDefault(); e.stopPropagation(); zoomIn(); }
       else if (k === "-" || k === "_") { e.preventDefault(); e.stopPropagation(); zoomOut(); }
@@ -1262,14 +1379,15 @@
         e.preventDefault(); e.stopPropagation();
         const dir = k === "ArrowLeft" ? -1 : 1;
         const step = e.shiftKey ? 60 : 5;
-        commitScrub(clamp(currentAbs() + dir * step, 0, DAY - 1));
+        const base = multiActive() ? S.multi.time : currentAbs();
+        commitScrub(clamp(base + dir * step, 0, DAY - 1));
       }
     });
 
     if (el.overview) {
       let odrag = null;
       el.overview.addEventListener("pointerdown", (e) => {
-        if (!S.segs.length || !(e.button === 0 || e.pointerType === "touch")) return;
+        if (!tlHasData() || !(e.button === 0 || e.pointerType === "touch")) return;
         const r = el.overview.getBoundingClientRect();
         const frac = clamp((e.clientX - r.left) / Math.max(1, r.width), 0, 1);
         const t = frac * DAY;
@@ -1300,7 +1418,160 @@
     if (el.tlZoomOut) el.tlZoomOut.onclick = () => zoomOut();
     if (el.tlFit) el.tlFit.onclick = fitDay;
     if (el.tlZoomLabel) el.tlZoomLabel.onclick = fitDay;
+    initTimelineChrome();
     updateZoomUi();
+  }
+
+  /* 时间轴高度（拖动顶部细条）与折叠（tl-head 右侧按钮），按单画面 / 多画面分别记住 */
+  function tlReadSaved(key) {
+    try {
+      const v = Number(localStorage.getItem(key));
+      return isFinite(v) && v > 0 ? v : 0;
+    } catch (_) { return 0; }
+  }
+  function tlWriteSaved(key, value) {
+    try {
+      if (value == null) localStorage.removeItem(key);
+      else localStorage.setItem(key, String(value));
+    } catch (_) {}
+  }
+  function multiDefaultTlHeight() {
+    const lanes = Math.max(1, multiLanes().length);
+    return clamp(22 + lanes * 30, 96, 260);
+  }
+  function applyTlHeight(height, persist) {
+    const h = clamp(Math.round(Number(height) || TL_DEFAULT_H), TL_MIN_H, TL_MAX_H);
+    S.tlHeight = h;
+    if (el.tlWrap) el.tlWrap.style.setProperty("--tl-h", `${h}px`);
+    if (el.tlResize) el.tlResize.setAttribute("aria-valuenow", String(h));
+    if (persist) tlWriteSaved(multiActive() ? "cam.tlHeight.multi" : "cam.tlHeight.single", h);
+    if (S.tlCollapsed) return;
+    drawTimeline();
+    updateZoomUi();
+    paintCursor(multiActive() ? S.multi.time : (S.tlPos || currentAbs()));
+  }
+  function enterMultiTimeline() {
+    const saved = tlReadSaved("cam.tlHeight.multi");
+    applyTlHeight(saved > 0 ? saved : multiDefaultTlHeight(), false);
+  }
+  function syncMultiTimelineHeight() {
+    if (!multiActive()) return;
+    if (!tlReadSaved("cam.tlHeight.multi")) applyTlHeight(multiDefaultTlHeight(), false);
+  }
+  function leaveMultiTimeline() {
+    const saved = tlReadSaved("cam.tlHeight.single");
+    if (saved > 0) applyTlHeight(saved, false);
+    else {
+      if (el.tlWrap) el.tlWrap.style.removeProperty("--tl-h");
+      const cssH = parseFloat(getComputedStyle(el.tlWrap).getPropertyValue("--tl-h"));
+      S.tlHeight = isFinite(cssH) && cssH > 0 ? cssH : TL_DEFAULT_H;
+      if (el.tlResize) el.tlResize.setAttribute("aria-valuenow", String(Math.round(S.tlHeight)));
+    }
+  }
+  function setTlCollapsed(collapsed, persist = true) {
+    S.tlCollapsed = !!collapsed;
+    if (el.tlWrap) el.tlWrap.classList.toggle("collapsed", S.tlCollapsed);
+    if (el.tlCollapse) {
+      el.tlCollapse.setAttribute("aria-expanded", S.tlCollapsed ? "false" : "true");
+      const label = S.tlCollapsed ? "展开时间轴" : "收起时间轴";
+      el.tlCollapse.title = label;
+      el.tlCollapse.setAttribute("aria-label", label);
+    }
+    if (persist) tlWriteSaved("cam.tlCollapsed", S.tlCollapsed ? "1" : "0");
+    if (S.tlCollapsed) {
+      if (el.hover) el.hover.classList.remove("show");
+      if (el.cursor) el.cursor.hidden = true;
+      return;
+    }
+    drawTimeline();
+    updateZoomUi();
+    paintCursor(multiActive() ? S.multi.time : (S.tlPos || currentAbs()));
+  }
+  function initTimelineChrome() {
+    const savedSingle = tlReadSaved("cam.tlHeight.single");
+    if (savedSingle > 0) {
+      const h = clamp(savedSingle, TL_MIN_H, TL_MAX_H);
+      S.tlHeight = h;
+      if (el.tlWrap) el.tlWrap.style.setProperty("--tl-h", `${h}px`);
+      if (el.tlResize) el.tlResize.setAttribute("aria-valuenow", String(h));
+    } else {
+      const cssH = parseFloat(getComputedStyle(el.tlWrap).getPropertyValue("--tl-h"));
+      S.tlHeight = isFinite(cssH) && cssH > 0 ? cssH : TL_DEFAULT_H;
+    }
+    setTlCollapsed(tlReadSaved("cam.tlCollapsed") === 1, false);
+
+    if (el.tlCollapse) {
+      el.tlCollapse.addEventListener("click", () => setTlCollapsed(!S.tlCollapsed, true));
+    }
+    if (!el.tlResize) return;
+    let rdrag = null;
+    const currentH = () => {
+      const v = parseFloat(el.tlWrap.style.getPropertyValue("--tl-h"));
+      return isFinite(v) && v > 0 ? v : S.tlHeight;
+    };
+    const resetHeight = () => {
+      if (multiActive()) {
+        if (tlReadSaved("cam.tlHeight.multi")) tlWriteSaved("cam.tlHeight.multi", null);
+        applyTlHeight(multiDefaultTlHeight(), false);
+      } else {
+        tlWriteSaved("cam.tlHeight.single", null);
+        if (el.tlWrap) el.tlWrap.style.removeProperty("--tl-h");
+        const cssH = parseFloat(getComputedStyle(el.tlWrap).getPropertyValue("--tl-h"));
+        S.tlHeight = isFinite(cssH) && cssH > 0 ? cssH : TL_DEFAULT_H;
+        el.tlResize.setAttribute("aria-valuenow", String(Math.round(S.tlHeight)));
+        if (!S.tlCollapsed) { drawTimeline(); updateZoomUi(); paintCursor(S.tlPos || currentAbs()); }
+      }
+    };
+    const moveResize = (clientY) => {
+      const h = clamp(rdrag.startH + (rdrag.startY - clientY), TL_MIN_H, TL_MAX_H);
+      applyTlHeight(h, false);
+    };
+    el.tlResize.addEventListener("pointerdown", (e) => {
+      if (S.tlCollapsed || e.button !== 0) return;
+      rdrag = { pointerId: e.pointerId, startY: e.clientY, startH: currentH(), moved: false };
+      el.tlResize.classList.add("dragging");
+      try { el.tlResize.setPointerCapture(e.pointerId); } catch (_) {}
+      e.preventDefault();
+      e.stopPropagation();
+    });
+    el.tlResize.addEventListener("pointermove", (e) => {
+      if (!rdrag || rdrag.pointerId !== e.pointerId) return;
+      if (Math.abs(e.clientY - rdrag.startY) > 2) rdrag.moved = true;
+      moveResize(e.clientY);
+    });
+    const endResize = (e) => {
+      if (!rdrag || rdrag.pointerId !== e.pointerId) return;
+      const moved = rdrag.moved;
+      rdrag = null;
+      el.tlResize.classList.remove("dragging");
+      try { el.tlResize.releasePointerCapture(e.pointerId); } catch (_) {}
+      if (moved && e.type === "pointerup") {
+        tlWriteSaved(multiActive() ? "cam.tlHeight.multi" : "cam.tlHeight.single", S.tlHeight);
+      }
+    };
+    el.tlResize.addEventListener("pointerup", endResize);
+    el.tlResize.addEventListener("pointercancel", endResize);
+    el.tlResize.addEventListener("dblclick", (e) => {
+      e.preventDefault();
+      resetHeight();
+    });
+    el.tlResize.addEventListener("keydown", (e) => {
+      const k = e.key;
+      if (k === "ArrowUp" || k === "ArrowDown") {
+        e.preventDefault();
+        e.stopPropagation();
+        const next = clamp(currentH() + (k === "ArrowUp" ? 16 : -16), TL_MIN_H, TL_MAX_H);
+        applyTlHeight(next, true);
+      } else if (k === "Home" || k === "0") {
+        e.preventDefault();
+        e.stopPropagation();
+        resetHeight();
+      } else if (k === "End") {
+        e.preventDefault();
+        e.stopPropagation();
+        applyTlHeight(TL_MAX_H, true);
+      }
+    });
   }
 
   /* --------------------------- 文件夹选择器 -------------------------- */
@@ -1315,9 +1586,9 @@
     const pickMode = mode !== "root";
     if (el.fsTitle) {
       el.fsTitle.textContent = mode === "dest" ? "选择迁移目标目录"
-        : mode === "link" ? "选择要关联的录像目录" : "选择录像文件夹";
+        : mode === "link" ? "添加活动录像目录" : "选择录像文件夹";
     }
-    el.fsOk.textContent = mode === "dest" ? "用这个目录" : mode === "link" ? "关联这个目录" : "用这个文件夹";
+    el.fsOk.textContent = mode === "dest" ? "用这个目录" : mode === "link" ? "添加这个目录" : "用这个文件夹";
     el.fsOk.disabled = false;
     const extra = el.fsModal.querySelector(".fs-extra");
     if (extra) extra.hidden = pickMode;
@@ -1325,14 +1596,14 @@
     else el.fsHint.textContent = mode === "dest"
       ? "选中用于归档的新目录，点右下角确认（需有读写权限）"
       : mode === "link"
-        ? "选中要合并扫描的录像目录，点右下角确认（需有读写权限）"
+        ? "选中要添加的录像目录，点右下角确认（可添加多个，查看目录可只读）"
         : "选中包含录像的目录，点右下角确认";
     if (el.fsNote) {
       const restricted = !!(S.cfg && S.cfg.restricted);
       if (mode === "dest") {
-        el.fsNote.innerHTML = "仅可选择<strong>飞牛授权且具有读写权限</strong>的目录；目标目录会按<strong>摄像头 / 日期 / 原文件名</strong>保存录像，不能与当前录像目录或已关联目录相同或互相嵌套。";
+        el.fsNote.innerHTML = "仅可选择<strong>飞牛授权且具有读写权限</strong>的目录；目标目录不能与摄像头实际录像文件夹（如 客厅、xiaomi_camera_videos）相同或互相嵌套，但可以与查看录像总目录下的摄像头文件夹同级（例如总目录里的归档文件夹）。";
       } else if (mode === "link") {
-        el.fsNote.innerHTML = "仅可选择<strong>飞牛授权且具有读写权限</strong>的目录；关联后应用会同时扫描它和当前目录，把同名顶层摄像头文件夹合并到一条时间轴。";
+        el.fsNote.innerHTML = "仅可选择<strong>飞牛授权目录</strong>中的文件夹；可添加多个活动目录（直接添加某个摄像头文件夹也可以），应用会一起扫描并把同名摄像头文件夹合并到一条时间轴；查看目录可只读，迁移目标才需要写入权限。";
       } else {
         el.fsNote.innerHTML = restricted
           ? "仅列出<strong>飞牛「授权目录」</strong>中允许访问的文件夹，不能选择其他目录。"
@@ -1990,7 +2261,12 @@
     let rsTimer = null;
     window.addEventListener("resize", () => {
       clearTimeout(rsTimer);
-      rsTimer = setTimeout(() => { drawTimeline(); updateZoomUi(); paintCursor(currentAbs()); }, 120);
+      rsTimer = setTimeout(() => {
+        const t = multiActive() ? S.multi.time : (S.tlPos || currentAbs());
+        drawTimeline();
+        updateZoomUi();
+        paintCursor(t);
+      }, 120);
     });
 
     window.addEventListener("beforeunload", () => {
@@ -2159,15 +2435,16 @@
     }
   }
 
-  function confirmMt({ title, message, okLabel = "确认", danger = false }) {
+  function confirmMt({ title, message, okLabel = "确认", danger = false, hideCancel = false }) {
     return new Promise((resolve) => {
       S.mt.confirmResolve = resolve;
       el.mtConfirmTitle.textContent = title;
       el.mtConfirmBody.textContent = message;
       el.mtConfirmOk.textContent = okLabel;
       el.mtConfirmOk.classList.toggle("danger-pill", !!danger);
+      el.mtConfirmCancel.hidden = !!hideCancel;
       el.mtConfirm.hidden = false;
-      setTimeout(() => el.mtConfirmCancel.focus(), 30);
+      setTimeout(() => (hideCancel ? el.mtConfirmOk : el.mtConfirmCancel).focus(), 30);
     });
   }
 
@@ -3028,14 +3305,22 @@
     const roots = data.roots || [];
     el.camRoots.innerHTML = roots.length ? roots.map((r) => {
       const linked = r.kind === "linked";
+      const archive = linked && !!r.archive;
+      const activeCount = roots.filter((x) => !(x.kind === "linked" && x.archive)).length;
+      const tag = archive ? "归档目录" : "活动目录";
+      const meta = archive
+        ? "迁移生成的归档目录：只读参与查看，不会再次被迁移；迁移完成后自动合并到同一摄像头时间轴"
+        : linked
+          ? "附加活动目录：与主目录一起扫描，也会一起参与当前摄像头的定时压缩 / 清理 / 迁移"
+          : `主活动目录（当前共 ${activeCount} 个活动目录）：可只读；要换主目录点右侧，更多目录点下方「添加活动目录」`;
       return `<div class="cam-root-item">
         <div class="cam-root-main">
-          <div class="cam-path"><span>${esc(r.path)}</span><span class="cam-tag${linked ? "" : " muted"}">${linked ? "关联目录" : "活动目录"}</span></div>
-          <div class="cam-meta">${linked ? "会同时扫描；可在第 ② 步把它里面的文件夹归到任意摄像头" : "整个软件当前使用的录像目录；要换一个目录来查看，点右侧「更换活动目录」"}</div>
+          <div class="cam-path"><span>${esc(r.path)}</span><span class="cam-tag${archive ? " muted" : ""}">${tag}</span></div>
+          <div class="cam-meta">${meta}</div>
         </div>
         ${linked
-          ? `<button class="pill" type="button" data-cam-unlink="${esc(r.path)}">移除关联</button>`
-          : `<button class="pill" type="button" data-cam-change-root="1">更换活动目录</button>`}
+          ? `<button class="pill" type="button" data-cam-unlink="${esc(r.path)}">移除目录</button>`
+          : `<button class="pill" type="button" data-cam-change-root="1">更换主目录</button>`}
       </div>`;
     }).join("") : `<div class="cam-empty">还没有可用的录像目录</div>`;
     el.camRoots.querySelectorAll("[data-cam-unlink]").forEach((btn) => {
@@ -3196,9 +3481,9 @@
 
   async function camUnlinkRoot(path) {
     const ok = await confirmMt({
-      title: "移除关联目录？",
-      message: `将不再扫描目录：\n${path}\n只移除应用内的关联关系，不会删除磁盘上的任何录像文件。`,
-      okLabel: "移除关联",
+      title: "移除这个录像目录？",
+      message: `将不再扫描目录：\n${path}\n只移除应用内的目录配置，不会删除磁盘上的任何录像文件。归档目录移除后仍保留在磁盘，可随时重新添加。`,
+      okLabel: "移除目录",
     });
     if (!ok) return;
     S.cam.saving = true;
@@ -3214,7 +3499,7 @@
       await camLoad(true);
       await reloadAfterMaintenance();
       if (S.mt.open) refreshMt(true);
-      camMsg("已移除关联目录，磁盘文件未改动", "ok");
+      camMsg("已移除录像目录，磁盘文件未改动", "ok");
     } catch (e) {
       camMsg(`移除失败：${e.message}`, "err");
       toast(`移除失败：${e.message}`, 4000);
@@ -3226,7 +3511,7 @@
 
   async function camLinkRoot(path) {
     S.cam.saving = true;
-    camMsg("正在关联目录并重新扫描录像库…");
+    camMsg("正在添加活动目录并重新扫描录像库…");
     syncCamButtons();
     try {
       await api("/api/roots/link", {
@@ -3237,11 +3522,11 @@
       await camLoad(true);
       await reloadAfterMaintenance();
       if (S.mt.open) refreshMt(true);
-      camMsg("已关联目录，请在下方确认每个文件夹归入哪个摄像头", "ok");
-      toast("关联目录已生效，录像库已刷新");
+      camMsg("已添加活动目录，请在下方确认每个文件夹归入哪个摄像头；可继续点「添加活动目录」添加更多", "ok");
+      toast("活动目录已添加，录像库已刷新");
     } catch (e) {
-      camMsg(`关联失败：${e.message}`, "err");
-      toast(`关联失败：${e.message}`, 4000);
+      camMsg(`添加活动目录失败：${e.message}`, "err");
+      toast(`添加活动目录失败：${e.message}`, 4000);
     } finally {
       S.cam.saving = false;
       syncCamButtons();
@@ -3250,7 +3535,7 @@
 
   function camChangeRoot() {
     if (camBusy()) return;
-    openFolderPicker("选择整个软件要使用的录像主目录（活动目录），选好后会重新扫描；已添加的关联目录会保留", {
+    openFolderPicker("选择整个软件要使用的录像主目录（主活动目录），选好后会重新扫描；已添加的其他活动目录和归档目录会保留", {
       mode: "root",
       initial: (S.cfg && S.cfg.root) || "",
       onPick: async (path) => {
@@ -3283,7 +3568,7 @@
   }
 
   function camAddRoot() {
-    openFolderPicker("选择要添加的关联录像目录（需飞牛授权且有读写权限，且不能与现有录像目录嵌套）", {
+    openFolderPicker("选择要添加的活动录像目录（可添加多个；可以直接选某个摄像头文件夹，也可以选总目录下的归档文件夹；查看目录可只读）", {
       mode: "link",
       initial: (S.cfg && S.cfg.root) || "",
       onPick: async (path) => { await camLinkRoot(path); },
@@ -3601,14 +3886,143 @@
     return { cams, groups, allSegs: all };
   }
 
+  // 多画面时间轴的泳道：按画面里出现的摄像头去重，保持画面顺序
+  function multiLanes() {
+    const m = S.multi;
+    const seen = new Set(), lanes = [];
+    for (const t of m.tiles || []) {
+      if (seen.has(t.cam)) continue;
+      seen.add(t.cam);
+      lanes.push({ cam: t.cam, segs: t.segList || [] });
+    }
+    return lanes;
+  }
+
+  function multiMiniXToSec(box, clientX) {
+    const r = box.getBoundingClientRect();
+    const frac = clamp((clientX - r.left) / Math.max(1, r.width), 0, 1);
+    return S.view.s + frac * viewSpan();
+  }
+
+  function multiMiniTime(tile) {
+    return tile.dragging ? tile.time : (tile.indep ? tile.time : S.multi.time);
+  }
+
+  // 悬浮控制条里的独立小时间轴：与底部同款录像块 + 网格 + 游标，仅绘制这一路的记录
+  function multiDrawMini(tile) {
+    if (!tile || !tile.miniCanvas || !tile.miniTl) return;
+    const box = tile.miniTl, cv = tile.miniCanvas;
+    const rect = box.getBoundingClientRect();
+    if (rect.width < 2 || rect.height < 2) return;
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const w = Math.max(1, Math.round(rect.width * dpr));
+    const h = Math.max(1, Math.round(rect.height * dpr));
+    if (cv.width !== w || cv.height !== h) { cv.width = w; cv.height = h; }
+    const g = cv.getContext("2d");
+    g.clearRect(0, 0, w, h);
+
+    const cTrack = cssVar("--track", "#e9e9ee");
+    const cLine = cssVar("--track-line", "rgba(60,60,67,.14)");
+    const cAccent = cssVar("--accent", "#007aff");
+    g.fillStyle = cTrack;
+    g.fillRect(0, 0, w, h);
+
+    const span = viewSpan();
+    const per = w / span;
+    const step = pickTickStep(span);
+    const firstTick = Math.ceil(S.view.s / step) * step;
+    g.strokeStyle = cLine;
+    g.lineWidth = Math.max(1, dpr * 0.5);
+    for (let t = firstTick; t <= S.view.e + 0.001; t += step) {
+      const x = Math.round((t - S.view.s) * per) + 0.5;
+      g.beginPath(); g.moveTo(x, 0); g.lineTo(x, h); g.stroke();
+    }
+
+    const blocks = mergeTlBlocks(tile.segList || []);
+    const bh = Math.round(h * 0.52);
+    const y = Math.round(h * 0.24);
+    g.fillStyle = cAccent;
+    for (const blk of blocks) {
+      if (blk.e < S.view.s || blk.b > S.view.e) continue;
+      const x = Math.max(0, (blk.b - S.view.s) * per);
+      const xe = Math.min(w, (blk.e - S.view.s) * per);
+      const bw = Math.max(2.5 * dpr, xe - x);
+      g.globalAlpha = blk.cached ? 0.95 : 0.45;
+      g.beginPath();
+      const rad = Math.min(3 * dpr, bw / 2, bh / 2);
+      if (g.roundRect) g.roundRect(x, y, bw, bh, rad);
+      else g.rect(x, y, bw, bh);
+      g.fill();
+    }
+    g.globalAlpha = 1;
+
+    const T = clamp(multiMiniTime(tile), 0, DAY - 1);
+    if (T >= S.view.s && T <= S.view.e) {
+      const xCss = clamp(((T - S.view.s) / span) * rect.width, 0, rect.width);
+      if (tile.miniCursor) {
+        tile.miniCursor.hidden = false;
+        tile.miniCursor.style.transform = `translateX(${xCss}px)`;
+      }
+      const x = xCss * dpr;
+      g.fillStyle = TL_CURSOR_COLOR;
+      g.fillRect(Math.max(0, x - 1 * dpr), 0, 2 * dpr, h);
+    } else if (tile.miniCursor) {
+      tile.miniCursor.hidden = true;
+    }
+
+    if (tile.miniRange) {
+      const full = viewSpan() >= DAY - 0.5;
+      const label = full ? "全天录像" : `${hm(S.view.s)}–${hm(S.view.e)}`;
+      if (tile.miniRange.textContent !== label) tile.miniRange.textContent = label;
+    }
+    box.setAttribute("aria-valuenow", String(Math.round(T)));
+    box.setAttribute("aria-valuetext", `${hms(T)}，${tile.cam}`);
+  }
+
+  function multiDrawAllMinis() {
+    if (!multiActive()) return;
+    for (const tile of S.multi.tiles || []) multiDrawMini(tile);
+  }
+
   function multiSetStatus(tile, text) {
     if (tile.statusText && tile.statusText.textContent !== text) tile.statusText.textContent = text;
   }
 
   function multiSetOverlay(tile, text) {
-    if (!tile.overlay || !tile.overlayText) return;
-    tile.overlayText.textContent = text || "";
-    tile.overlay.classList.toggle("show", !!text);
+    if (!tile.overlay) return;
+    const ov = tile.overlay;
+    ov.classList.remove("norec");
+    if (tile.popIcon) tile.popIcon.hidden = true;
+    if (tile.popTitle) tile.popTitle.hidden = true;
+    if (tile.popSub) tile.popSub.hidden = true;
+    if (tile.popAction) tile.popAction.hidden = true;
+    tile.noRecNext = null;
+    if (tile.overlayText) tile.overlayText.textContent = text || "";
+    ov.classList.toggle("show", !!text);
+  }
+
+  // 没有录像时用居中弹窗卡片，给出摄像头名与下一段录像入口
+  function multiSetNoRec(tile, nextSeg) {
+    if (!tile.overlay) return;
+    const ov = tile.overlay;
+    ov.classList.add("show", "norec");
+    if (tile.popIcon) tile.popIcon.hidden = false;
+    if (tile.popTitle) { tile.popTitle.hidden = false; tile.popTitle.textContent = "这个时段没有录像"; }
+    if (tile.overlayText) tile.overlayText.textContent = `${tile.cam} 在这个时间点没有录像`;
+    if (tile.popSub) {
+      tile.popSub.hidden = false;
+      tile.popSub.textContent = nextSeg
+        ? `下一段录像 ${hms(nextSeg.s)} 开始`
+        : "这之后当天没有更多录像了，可以往前拖动时间轴查找";
+    }
+    tile.noRecNext = nextSeg || null;
+    if (tile.popAction) {
+      tile.popAction.hidden = !nextSeg;
+      if (nextSeg) {
+        tile.popAction.textContent = `跳到下一段录像（${hms(nextSeg.s)}）`;
+        tile.popAction.setAttribute("aria-label", `跳到 ${tile.cam} 的下一段录像 ${hms(nextSeg.s)}`);
+      }
+    }
   }
 
   function multiUpdateTileIndep(tile) {
@@ -3620,9 +4034,8 @@
   }
 
   function multiUpdateTileUI(tile) {
-    if (!tile || !tile.scrub) return;
-    const t = tile.indep ? tile.time : S.multi.time;
-    if (!tile.dragging) tile.scrub.value = String(Math.floor(clamp(t, 0, DAY - 1)));
+    if (!tile || !tile.clock) return;
+    const t = clamp(tile.dragging ? tile.time : (tile.indep ? tile.time : S.multi.time), 0, DAY - 1);
     const txt = hms(t);
     if (tile.clock.textContent !== txt) tile.clock.textContent = txt;
     const icon = tile.playing ? "❚❚" : "▶";
@@ -3630,6 +4043,7 @@
     tile.playBtn.setAttribute("aria-label", tile.playing ? "暂停这个画面" : "播放这个画面");
     tile.playBtn.title = tile.playing ? "暂停这个画面（独立控制）" : "播放这个画面（独立控制）";
     tile.wrap.classList.toggle("playing", !!tile.playing);
+    multiDrawMini(tile);
   }
 
   function multiClearStream(tile) {
@@ -3716,7 +4130,8 @@
       tile.poster.classList.remove("show");
       tile.video.classList.remove("show");
       multiSetStatus(tile, "无录像");
-      multiSetOverlay(tile, `${tile.cam} 在这个时间点没有录像\n拖动时间轴找有录像的时间，或用下方主时间轴统一换时间`);
+      const j = nextAfter(t, list);
+      multiSetNoRec(tile, j >= 0 ? list[j] : null);
       return;
     }
     const seg = list[i];
@@ -3785,13 +4200,31 @@
       <div class="mv-screen">
         <img class="mv-poster" alt="" draggable="false">
         <video class="mv-video" muted playsinline preload="auto"></video>
-        <div class="mv-overlay"><span class="mv-overlay-text"></span></div>
+        <div class="mv-overlay">
+          <div class="mv-pop">
+            <span class="mv-pop-icon" hidden>
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="5" width="18" height="16" rx="3"/><path d="M3 10h18M8 3v4M16 3v4M9 15l6 4M15 15l-6 4"/></svg>
+            </span>
+            <div class="mv-pop-title" hidden></div>
+            <div class="mv-overlay-text mv-pop-text"></div>
+            <div class="mv-pop-sub" hidden></div>
+            <button class="mv-pop-action" type="button" hidden></button>
+          </div>
+        </div>
         <div class="mv-status"><span class="mv-status-dot"></span><span class="mv-status-text">等待播放</span></div>
-        <div class="mv-float">
-          <button class="mv-play" type="button" title="独立播放这个画面" aria-label="独立播放或暂停这个画面">▶</button>
-          <span class="mv-clock">00:00:00</span>
-          <input class="mv-scrub" type="range" min="0" max="${DAY - 1}" step="1" value="0" aria-label="这个画面的独立时间轴">
-          <button class="mv-follow" type="button" title="这个画面正在跟随底部时间轴">跟随中</button>
+        <div class="mv-float" role="group" aria-label="这个画面的独立控制">
+          <div class="mv-float-row">
+            <button class="mv-play" type="button" title="独立播放这个画面" aria-label="独立播放或暂停这个画面">▶</button>
+            <span class="mv-clock">00:00:00</span>
+            <span class="mv-tl-range">全天录像</span>
+            <span class="mv-float-spacer"></span>
+            <button class="mv-follow" type="button" title="这个画面正在跟随底部时间轴">跟随中</button>
+          </div>
+          <div class="mv-tl" tabindex="0" role="slider" aria-label="这个画面的独立时间轴（显示当天录像分布）"
+               aria-valuemin="0" aria-valuemax="${DAY - 1}" aria-valuenow="0" title="拖动定位；滚轮缩放；双击放大；方向键微调">
+            <canvas class="mv-tl-canvas"></canvas>
+            <span class="mv-tl-cursor" hidden></span>
+          </div>
         </div>
       </div>`;
     const tile = {
@@ -3799,15 +4232,18 @@
       indep: false, time: m.time, playing: false, started: m.started, dragging: false,
       segList: m.groups[cam] || [], currentSegId: null, loadedQuality: null, loadOffset: 0,
       hasSrc: false, loading: false, wantPlay: false, posterKey: null, posterTok: 0,
-      retryAt: 0, lastReloadAt: 0, dragTimer: null,
+      retryAt: 0, lastReloadAt: 0, dragTimer: null, dragPointer: null, noRecNext: null,
       wrap,
       camSel: wrap.querySelector(".mv-cam"), qualitySel: wrap.querySelector(".mv-quality"),
       sizeSel: wrap.querySelector(".mv-size"), removeBtn: wrap.querySelector(".mv-remove"),
       poster: wrap.querySelector(".mv-poster"), video: wrap.querySelector(".mv-video"),
       overlay: wrap.querySelector(".mv-overlay"), overlayText: wrap.querySelector(".mv-overlay-text"),
+      popIcon: wrap.querySelector(".mv-pop-icon"), popTitle: wrap.querySelector(".mv-pop-title"),
+      popSub: wrap.querySelector(".mv-pop-sub"), popAction: wrap.querySelector(".mv-pop-action"),
       statusText: wrap.querySelector(".mv-status-text"), playBtn: wrap.querySelector(".mv-play"),
-      clock: wrap.querySelector(".mv-clock"), scrub: wrap.querySelector(".mv-scrub"),
-      follow: wrap.querySelector(".mv-follow"),
+      clock: wrap.querySelector(".mv-clock"), follow: wrap.querySelector(".mv-follow"),
+      miniTl: wrap.querySelector(".mv-tl"), miniCanvas: wrap.querySelector(".mv-tl-canvas"),
+      miniCursor: wrap.querySelector(".mv-tl-cursor"), miniRange: wrap.querySelector(".mv-tl-range"),
     };
     const v = tile.video;
     tile.camSel.onchange = () => {
@@ -3822,6 +4258,9 @@
       tile.poster.classList.remove("show");
       multiUpdateTileIndep(tile);
       multiUpdateTileUI(tile);
+      syncMultiTimelineHeight();
+      drawTimeline();
+      updateZoomUi();
       if (m.started && m.playing) multiTileSync(tile, m.time, true, true);
       else multiTileSync(tile, m.time, false, true);
       multiUpdateStageBar();
@@ -3843,28 +4282,101 @@
     tile.removeBtn.onclick = () => multiRemoveTile(tile);
     tile.playBtn.onclick = () => multiToggleTilePlay(tile);
     tile.follow.onclick = () => multiFollowTile(tile);
-    tile.scrub.addEventListener("pointerdown", () => {
+    tile.popAction.onclick = () => {
+      const seg = tile.noRecNext;
+      if (!seg) return;
       if (!tile.indep) multiDetachTile(tile);
-      tile.dragging = true;
-      clearTimeout(tile.dragTimer);
-    });
-    tile.scrub.addEventListener("input", () => {
-      if (!tile.indep) multiDetachTile(tile);
-      tile.dragging = true;
-      clearTimeout(tile.dragTimer);
-      tile.dragTimer = setTimeout(() => { tile.dragging = false; }, 350);
-      tile.time = clamp(Number(tile.scrub.value) || 0, 0, DAY - 1);
-      tile.clock.textContent = hms(tile.time);
-    });
-    tile.scrub.addEventListener("change", () => {
-      clearTimeout(tile.dragTimer);
-      tile.dragging = false;
-      tile.time = clamp(Number(tile.scrub.value) || 0, 0, DAY - 1);
       tile.started = true;
-      if (!tile.indep) multiDetachTile(tile);
+      tile.time = clamp(seg.s, 0, DAY - 1);
+      tile.playing = tile.indep ? tile.playing : m.playing;
       multiTileSync(tile, tile.time, tile.playing, true);
       multiUpdateTileUI(tile);
       multiUpdateStageBar();
+      multiUpdateBottomClock();
+    };
+
+    // 悬浮控制条内的独立时间轴（canvas）：拖动 scrub、滚轮缩放共享时间窗、方向键微调
+    const seekTileFromMini = (e, commit) => {
+      const T = clamp(multiMiniXToSec(tile.miniTl, e.clientX), 0, DAY - 1);
+      tile.time = T;
+      tile.clock.textContent = hms(T);
+      multiDrawMini(tile);
+      if (commit) {
+        tile.started = true;
+        multiTileSync(tile, tile.time, tile.playing, true);
+        multiUpdateTileUI(tile);
+        multiUpdateStageBar();
+        multiUpdateBottomClock();
+      }
+    };
+    tile.miniTl.addEventListener("pointerdown", (e) => {
+      if (e.pointerType === "mouse" && e.button !== 0) return;
+      e.preventDefault();
+      e.stopPropagation();
+      if (!tile.indep) multiDetachTile(tile);
+      tile.dragging = true;
+      tile.dragPointer = e.pointerId;
+      clearTimeout(tile.dragTimer);
+      try { tile.miniTl.setPointerCapture(e.pointerId); } catch (_) {}
+      seekTileFromMini(e, false);
+    });
+    tile.miniTl.addEventListener("pointermove", (e) => {
+      if (!tile.dragging || tile.dragPointer !== e.pointerId) return;
+      e.preventDefault();
+      seekTileFromMini(e, false);
+    });
+    const endMiniDrag = (e) => {
+      if (!tile.dragging || tile.dragPointer !== e.pointerId) return;
+      tile.dragging = false;
+      tile.dragPointer = null;
+      try { tile.miniTl.releasePointerCapture(e.pointerId); } catch (_) {}
+      if (e.type === "pointercancel") { multiUpdateTileUI(tile); return; }
+      seekTileFromMini(e, true);
+    };
+    tile.miniTl.addEventListener("pointerup", endMiniDrag);
+    tile.miniTl.addEventListener("pointercancel", endMiniDrag);
+    tile.miniTl.addEventListener("wheel", (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      const span = viewSpan();
+      const r = tile.miniTl.getBoundingClientRect();
+      if (Math.abs(e.deltaX) > Math.abs(e.deltaY)) {
+        setView(S.view.s + (e.deltaX / Math.max(1, r.width)) * span, span);
+        return;
+      }
+      const T = multiMiniXToSec(tile.miniTl, e.clientX);
+      zoomToSpan(span * Math.exp(clamp(e.deltaY, -240, 240) * 0.0016), T);
+    }, { passive: false });
+    tile.miniTl.addEventListener("dblclick", (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      const T = multiMiniXToSec(tile.miniTl, e.clientX);
+      if (viewSpan() <= MIN_SPAN + 0.5) fitDay();
+      else zoomToSpan(viewSpan() / 2, T);
+    });
+    tile.miniTl.addEventListener("keydown", (e) => {
+      const k = e.key;
+      if (k === "ArrowLeft" || k === "ArrowRight") {
+        e.preventDefault(); e.stopPropagation();
+        const dir = k === "ArrowLeft" ? -1 : 1;
+        const step = e.shiftKey ? 60 : 5;
+        if (!tile.indep) multiDetachTile(tile);
+        tile.started = true;
+        tile.time = clamp(multiMiniTime(tile) + dir * step, 0, DAY - 1);
+        multiTileSync(tile, tile.time, tile.playing, true);
+        multiUpdateTileUI(tile);
+        multiUpdateStageBar();
+        multiUpdateBottomClock();
+      } else if (k === "+" || k === "=") {
+        e.preventDefault(); e.stopPropagation();
+        zoomToSpan(ZOOM_STEPS.find((x) => x < viewSpan() - 1) || MIN_SPAN, multiMiniTime(tile));
+      } else if (k === "-" || k === "_") {
+        e.preventDefault(); e.stopPropagation();
+        zoomToSpan(ZOOM_STEPS.find((x) => x > viewSpan() + 1) || DAY, multiMiniTime(tile));
+      } else if (k === "0") {
+        e.preventDefault(); e.stopPropagation();
+        fitDay();
+      }
     });
     v.addEventListener("loadeddata", () => {
       if (!tile.hasSrc) return;
@@ -3979,6 +4491,12 @@
       else multiTileSync(tile, m.time, false, true);
     }
     multiUpdateStageBar();
+    if (m.open) {
+      syncMultiTimelineHeight();
+      drawTimeline();
+      updateZoomUi();
+      paintCursor(m.time);
+    }
     return tile;
   }
 
@@ -3997,6 +4515,10 @@
     try { tile.video.load(); } catch (_) {}
     tile.wrap.remove();
     multiUpdateStageBar();
+    syncMultiTimelineHeight();
+    drawTimeline();
+    updateZoomUi();
+    paintCursor(m.time);
   }
 
   function multiDetachTile(tile) {
@@ -4233,14 +4755,26 @@
 
   async function multiOpen() {
     if (multiActive()) return;
-    if (!S.date) return toast("请先选择一个有录像的日期，再打开多画面回放", 3500);
+    if (!S.date) {
+      await confirmMt({
+        title: "还不能打开多画面",
+        message: "请先在左侧选择一个有录像的日期，再打开多画面回放。",
+        okLabel: "知道了", hideCancel: true,
+      });
+      return;
+    }
     let data;
     try { data = await api(`/api/day?date=${encodeURIComponent(S.date)}`); }
     catch (e) { toast(`读取多画面录像失败：${e.message}`, 4000); return; }
     if (multiActive()) return;
     const built = multiBuildDay(data.segments || []);
     if (built.cams.length < 2) {
-      toast("当前日期至少要有两个摄像头有录像才能使用多画面", 3200);
+      const only = built.cams.length === 1 ? `只有「${built.cams[0]}」有录像` : "没有摄像头有录像";
+      await confirmMt({
+        title: "没有可用的多画面",
+        message: `当前日期 ${S.date} ${only}，至少需要两个摄像头在这一天有录像才能打开多画面回放。`,
+        okLabel: "知道了", hideCancel: true,
+      });
       return;
     }
     const m = S.multi;
@@ -4265,6 +4799,7 @@
     const defs = m.cams.slice(0, Math.min(4, MULTI_MAX));
     defs.sort((a, b) => (a === S.camCur ? -1 : 0) - (b === S.camCur ? -1 : 0));
     for (const c of defs) multiAddTile(c, "360", "normal", false, false);
+    enterMultiTimeline();
     drawTimeline();
     updateZoomUi();
     for (const tile of m.tiles) {
@@ -4298,8 +4833,10 @@
     if (el.multiBtn) { el.multiBtn.textContent = "多画面"; el.multiBtn.classList.remove("on"); }
     S.playing = false; S.wantPlay = false; S.gapPos = null; S.pending = null;
     S.idx = -1;
+    leaveMultiTimeline();
     drawTimeline();
     updateZoomUi();
+    paintCursor(S.tlPos != null ? S.tlPos : endT);
     if (S.segs.length) {
       if (indexAt(endT) >= 0) { S.gapPos = null; S.tlPos = endT; seekTo(endT, false); }
       else positionEmpty(endT);
@@ -4358,6 +4895,7 @@
       }
       multiUpdateTileUI(tile);
     }
+    syncMultiTimelineHeight();
     drawTimeline();
     updateZoomUi();
     updatePlayBtn();
@@ -4401,7 +4939,7 @@
   boot();
 
   // 后台转码完成后刷新时间轴（缓存状态变了）
-  setInterval(() => { if (S.segs.length) drawTimeline(); }, 20000);
+  setInterval(() => { if (S.segs.length || multiActive()) drawTimeline(); }, 20000);
 
   // 调试出口：控制台可查状态、可跳转，也方便自动化验证
   window.__cam = {

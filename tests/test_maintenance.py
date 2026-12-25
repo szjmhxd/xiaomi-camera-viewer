@@ -772,6 +772,45 @@ class CameraFoldersAndRulesTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.app.set_camera_bindings([{"path": str(self.root / "不存在"), "camera": "x"}])
 
+    def test_single_camera_root_with_date_buckets_is_one_camera(self):
+        cam_root = self.root / "b88880054a3f"
+        for bucket, ts in (("2026120622", 1700000000), ("2026120623", 1700003600)):
+            folder = cam_root / bucket
+            folder.mkdir(parents=True, exist_ok=True)
+            self._write_clip(folder, f"2M0S_{ts}.mp4", 1800)
+        self.app.set_root(cam_root, wait=True)
+        self.assertEqual(sorted({s.cam for s in self.app.index.segs}), ["b88880054a3f"])
+        src = self.app.camera_sources()
+        self.assertEqual(len(src["folders"]), 1)
+        f = src["folders"][0]
+        self.assertEqual(f["path"], str(cam_root))
+        self.assertEqual(f["folder"], "")
+        self.assertEqual(f["detected"], "b88880054a3f")
+        self.assertEqual(f["camera"], "b88880054a3f")
+        self.assertTrue(f["single_camera_root"])
+        self.assertEqual(src["cameras"], ["b88880054a3f"])
+        # 整个摄像头目录可以手工改名为「前门」，所有日期分桶一起归入这个摄像头
+        self.app.set_camera_bindings([{"path": str(cam_root), "camera": "前门"}], wait=True)
+        self.assertEqual(sorted({s.cam for s in self.app.index.segs}), ["前门"])
+        # 关联归档目录后，同名摄像头文件夹自动合并到同一条时间轴
+        arch = self.dest / "前门" / "2026_12_25"
+        arch.mkdir(parents=True, exist_ok=True)
+        self._write_clip(arch, "2M0S_1700007200.mp4", 1800)
+        self.app.link_root(self.dest, camera="", wait=True)
+        self.assertEqual(sorted(s.cam for s in self.app.index.segs), ["前门", "前门", "前门"])
+        folders = {x["path"]: x for x in self.app.camera_sources()["folders"]}
+        self.assertEqual(folders[str(self.dest / "前门")]["camera"], "前门")
+
+    def test_direct_mp4_root_uses_folder_name(self):
+        direct = self.root / "客厅一"
+        direct.mkdir()
+        self._write_clip(direct, "2M0S_1700000000.mp4", 1600)
+        self.app.set_root(direct, wait=True)
+        src = self.app.camera_sources()
+        self.assertEqual(src["cameras"], ["客厅一"])
+        self.assertEqual(src["folders"][0]["detected"], "客厅一")
+        self.assertEqual(src["folders"][0]["folder"], "")
+
     def test_trash_capacity_rule_removes_oldest_batches(self):
         rdir = self.root / server.RECYCLE_DIR
         def make_batch(name, created, size):

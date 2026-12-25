@@ -305,6 +305,51 @@ def _safe_camera_name(text) -> str:
     return re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", str(text or "")).strip(" .")[:80]
 
 
+_DATE_BUCKET_RE = re.compile(
+    r"^(?:\d{8}(?:\d{2}){0,2}|\d{4}[-_.]\d{2}[-_.]\d{2}(?:[-_. ]?\d{2}(?:[-_.:]?\d{2})?)?)$"
+)
+_SCAN_SKIP_DIRS = (".git", "node_modules", "#recycle", "@eaDir", ".cam-viewer-recycle", ".cam-viewer-tmp")
+
+
+def _looks_like_date_bucket(name: str) -> bool:
+    """判断一级子文件夹名是不是日期/小时分桶（如 2026120622、2026_12_06）。"""
+    return bool(_DATE_BUCKET_RE.match(str(name or "").strip()))
+
+
+def _is_single_camera_root(root) -> bool:
+    """扫描根目录本身就是一个摄像头目录时返回 True。
+
+    常见两种情况：根目录里直接放着 mp4；或者根目录下几乎全是日期/小时分桶
+    （如 b88880054a3f/2026120622/xxx.mp4）。这时根目录整体算作一个摄像头，
+    不能把每个日期文件夹都误当成独立摄像头。
+    """
+    try:
+        entries = list(os.scandir(root))
+    except OSError:
+        return False
+    dirs: list[str] = []
+    for e in entries:
+        try:
+            if e.is_file(follow_symlinks=False):
+                if e.name.lower().endswith(".mp4"):
+                    return True
+            elif e.is_dir(follow_symlinks=False):
+                if e.name in _SCAN_SKIP_DIRS or e.name.startswith("."):
+                    continue
+                dirs.append(e.name)
+        except OSError:
+            continue
+    if not dirs:
+        return False
+    date_n = sum(1 for n in dirs if _looks_like_date_bucket(n))
+    return date_n > 0 and (date_n == len(dirs) or (date_n >= 3 and date_n / len(dirs) >= 0.8))
+
+
+def _root_camera_name(root_str: str) -> str:
+    name = os.path.basename(os.path.normpath(str(root_str or "")))
+    return _safe_camera_name(name) or "default"
+
+
 def _safe_new_folder_name(text) -> str:
     name = str(text or "").strip()
     if not name:
@@ -756,6 +801,8 @@ class Index:
         for scan_root, prefix, fixed_cam in scans:
             stack = [scan_root]
             root_str = str(scan_root)
+            single_cam = _is_single_camera_root(scan_root)
+            root_cam_name = _root_camera_name(root_str)
             while stack:
                 d = stack.pop()
                 meta = load_sources(str(d))
@@ -790,13 +837,13 @@ class Index:
                                 start = int(st.st_mtime)
                             sub = os.path.relpath(e.path, root_str).replace("\\", "/")
                             sid = prefix + sub
-                            first = sub.split("/")[0] if "/" in sub else ""
+                            first = "" if single_cam else (sub.split("/")[0] if "/" in sub else "")
                             ck = (root_str, first)
                             cam = cam_cache.get(ck)
                             if cam is None:
                                 folder_path = os.path.join(root_str, first) if first else root_str
                                 bound = binding_map.get(os.path.normcase(os.path.abspath(folder_path)))
-                                cam = bound or fixed_cam or (first or "default")
+                                cam = bound or fixed_cam or (first or root_cam_name)
                                 cam_cache[ck] = cam
                             cams.add(cam)
                             dur = self.durations.get(sid) or (info[1] if info else 60.0)
@@ -1586,17 +1633,29 @@ class App:
             with idx.lock:
                 segs = list(idx.segs)
         folders: dict[str, dict] = {}
+        single_cache: dict[str, bool] = {}
         for seg in segs:
             scan_root = str(seg.root or self.root)
-            first = seg.sub.split("/")[0] if "/" in seg.sub else ""
-            folder_path = os.path.join(scan_root, first) if first else scan_root
+            if scan_root not in single_cache:
+                single_cache[scan_root] = _is_single_camera_root(scan_root)
+            single_cam = single_cache[scan_root]
+            root_cam_name = _root_camera_name(scan_root)
+            if single_cam:
+                first = ""
+                folder_path = scan_root
+                detected = root_cam_name
+            else:
+                first = seg.sub.split("/")[0] if "/" in seg.sub else ""
+                folder_path = os.path.join(scan_root, first) if first else scan_root
+                detected = first or root_cam_name
             key = os.path.normcase(os.path.abspath(folder_path))
             item = folders.get(key)
             if item is None:
                 item = {
                     "path": str(Path(os.path.normpath(folder_path))),
                     "root": scan_root, "folder": first,
-                    "detected": first or "default", "camera": seg.cam,
+                    "detected": detected, "camera": seg.cam,
+                    "single_camera_root": single_cam,
                     "files": 0, "bytes": 0, "days": set(),
                 }
                 folders[key] = item

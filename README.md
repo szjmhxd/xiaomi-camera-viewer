@@ -118,10 +118,10 @@ docker compose up -d
 镜像由 GitHub Actions 构建（amd64 + arm64），推 tag 或改主分支都会触发。**首次构建完成后，需要到 GitHub 仓库的 Packages 页面把镜像可见性改成 public**，否则 NAS 拉取会返回 401。不想用现成镜像就本地构建：
 
 ```bash
-docker build -t xiaomi-camera-viewer:2.1.0 .
+docker build -t xiaomi-camera-viewer:2.1.1 .
 ```
 
-然后把 compose 里的 `image:` 换成 `xiaomi-camera-viewer:2.1.0`，或改成 `build: .`。
+然后把 compose 里的 `image:` 换成 `xiaomi-camera-viewer:2.1.1`，或改成 `build: .`。
 
 ### 国内拉取镜像（ghcr.io 被重置）
 
@@ -141,12 +141,12 @@ curl -sI https://ghcr.m.daocloud.io/v2/ | head -1
 
 ```bash
 # 1) 拉
-docker pull ghcr.1ms.run/szjmhxd/xiaomi-camera-viewer:2.1.0
-#    或 docker pull ghcr.nju.edu.cn/szjmhxd/xiaomi-camera-viewer:2.1.0
+docker pull ghcr.1ms.run/szjmhxd/xiaomi-camera-viewer:2.1.1
+#    或 docker pull ghcr.nju.edu.cn/szjmhxd/xiaomi-camera-viewer:2.1.1
 
 # 2) 打回原名（关键，否则 compose 认不到）
-docker tag ghcr.1ms.run/szjmhxd/xiaomi-camera-viewer:2.1.0 \
-           ghcr.io/szjmhxd/xiaomi-camera-viewer:2.1.0
+docker tag ghcr.1ms.run/szjmhxd/xiaomi-camera-viewer:2.1.1 \
+           ghcr.io/szjmhxd/xiaomi-camera-viewer:2.1.1
 
 # 3) 直接起，本地已有镜像就不会再去拉
 docker compose up -d
@@ -195,9 +195,9 @@ docker compose up -d
 ### 打包（零依赖 Node，不需要 fnpack）
 
 ```bash
-node scripts/build-fpk.mjs                 # 默认 platform=all → dist/cam-viewer_2.1.0.fpk，并生成 dist/fnpack-src/
+node scripts/build-fpk.mjs                 # 默认 platform=all → dist/cam-viewer_2.1.1.fpk，并生成 dist/fnpack-src/
 node scripts/build-fpk.mjs --platform both # 同时产出 x86 / arm 两个包
-node scripts/build-fpk.mjs --version 2.1.0
+node scripts/build-fpk.mjs --version 2.1.1
 # 兼容入口（内部同样调用 Node 脚本）：./fnos/build.sh
 ```
 

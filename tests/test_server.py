@@ -220,5 +220,65 @@ class CacheValidationTest(unittest.TestCase):
             self.assertFalse(server.mp4_cache_valid(Path(td) / "missing.mp4"))
 
 
+class StreamChunkTest(unittest.TestCase):
+    def test_read_chunk_uses_nonblocking_read1(self):
+        class Pipe:
+            def __init__(self):
+                self.calls = []
+
+            def read1(self, n):
+                self.calls.append(n)
+                return b"head"
+
+            def read(self, n):  # pragma: no cover - 调用到就说明又退回阻塞读取
+                raise AssertionError("不能用 read(n)，会等缓冲区凑满")
+
+        pipe = Pipe()
+        self.assertEqual(server.Encoder.read_chunk(pipe, 16384), b"head")
+        self.assertEqual(pipe.calls, [16384])
+
+    def test_open_stream_returns_partial_first_chunk(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        enc = server.Encoder(Path(tmp.name), mode="cpu")
+        enc.active = "cpu"
+        enc.hwdecode = False
+
+        class Pipe:
+            def __init__(self):
+                self.done = False
+
+            def read1(self, n):
+                if self.done:
+                    return b""
+                self.done = True
+                return b"fmp4-header"
+
+            def read(self, n):  # pragma: no cover
+                raise AssertionError("open_stream 必须用 read1 探测首块")
+
+        class Proc:
+            def __init__(self):
+                self.stdout = Pipe()
+                self.killed = False
+
+            def poll(self):
+                return None
+
+            def kill(self):
+                self.killed = True
+
+            def wait(self, timeout=None):
+                return 0
+
+        proc = Proc()
+        with mock.patch.object(enc, "stream", return_value=proc):
+            got, first, used_hw = enc.open_stream("in.mp4", 0.0, 5.0, height=360)
+        self.assertIs(got, proc)
+        self.assertEqual(first, b"fmp4-header")
+        self.assertFalse(used_hw)
+        self.assertFalse(proc.killed)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1286,6 +1286,19 @@ class Encoder:
             creationflags=CREATE_NO_WINDOW,
         )
 
+    @staticmethod
+    def read_chunk(stream, n: int = 65536) -> bytes:
+        """读取当前已经产出的数据，不等待缓冲区凑满 n 字节。
+
+        ffmpeg 输出是管道；BufferedReader.read(n) 会一直阻塞到凑满 n 字节或 EOF，
+        低码率 360p 流可能要攒好几秒甚至整段结束才返回，浏览器就会一直卡缓冲。
+        read1 只做一次底层读取，有多少返回多少，边转边播才顺畅。
+        """
+        reader = getattr(stream, "read1", None)
+        if reader is not None:
+            return reader(n)
+        return stream.read(n)
+
     def open_stream(self, src: str, ss: float | None, dur: float | None,
                     height: int | None = None):
         """启动流式转码并预读第一块数据。
@@ -1300,7 +1313,7 @@ class Encoder:
             first = b""
             try:
                 if proc.stdout is not None:
-                    first = proc.stdout.read(65536)
+                    first = self.read_chunk(proc.stdout, 16384)
             except (OSError, ValueError):
                 first = b""
             if first:
@@ -4630,7 +4643,7 @@ class Handler(BaseHTTPRequestHandler):
             sent += len(first)
             assert proc.stdout is not None
             while True:
-                chunk = proc.stdout.read(65536)
+                chunk = self.app.encoder.read_chunk(proc.stdout, 65536)
                 if not chunk:
                     break
                 self.wfile.write(chunk)

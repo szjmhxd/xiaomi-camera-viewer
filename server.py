@@ -43,7 +43,7 @@ from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-VERSION = "1.10.0"
+VERSION = "1.11.0"
 
 
 def base_path() -> str:
@@ -299,6 +299,23 @@ def dir_writable(path) -> bool:
         return True
     except OSError:
         return False
+
+
+def _safe_camera_name(text) -> str:
+    return re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", str(text or "")).strip(" .")[:80]
+
+
+def _safe_new_folder_name(text) -> str:
+    name = str(text or "").strip()
+    if not name:
+        raise ValueError("请填写新文件夹名称")
+    if name in (".", "..") or name.startswith("."):
+        raise ValueError("文件夹名称不能以 . 开头")
+    if re.search(r'[<>:"/\\|?*\x00-\x1f]', name):
+        raise ValueError('文件夹名称不能包含 \\ / : * ? " < > | 等字符')
+    if len(name) > 80:
+        raise ValueError("文件夹名称不能超过 80 个字符")
+    return name
 
 
 def local_now_info() -> dict:
@@ -671,10 +688,11 @@ class Index:
     这里统一用 os.scandir 的 DirEntry.stat()，它复用目录枚举时已有的元数据。
     """
 
-    def __init__(self, root: Path, cache_dir: Path, linked_roots=None):
+    def __init__(self, root: Path, cache_dir: Path, linked_roots=None, camera_bindings=None):
         self.root = Path(root)
         self.cache_dir = cache_dir
         self.linked_roots = [dict(x) for x in (linked_roots or [])]
+        self.camera_bindings = [dict(x) for x in (camera_bindings or [])]
         self.lock = threading.RLock()
         self.segs: list[Segment] = []
         self.by_id: dict[str, Segment] = {}
@@ -727,6 +745,13 @@ class Index:
             tag = hashlib.sha1(os.path.normcase(os.path.abspath(p)).encode("utf-8")).hexdigest()[:8]
             scans.append((Path(p), f"@{tag}/", str(ent.get("camera") or "").strip()))
 
+        binding_map = {
+            os.path.normcase(os.path.abspath(str(b.get("path") or ""))): str(b.get("camera") or "").strip()
+            for b in self.camera_bindings
+            if b.get("path") and str(b.get("camera") or "").strip()
+        }
+        cam_cache: dict[tuple[str, str], str] = {}
+
         for scan_root, prefix, fixed_cam in scans:
             stack = [scan_root]
             root_str = str(scan_root)
@@ -764,7 +789,14 @@ class Index:
                                 start = int(st.st_mtime)
                             sub = os.path.relpath(e.path, root_str).replace("\\", "/")
                             sid = prefix + sub
-                            cam = fixed_cam or (sub.split("/")[0] if "/" in sub else "default")
+                            first = sub.split("/")[0] if "/" in sub else ""
+                            ck = (root_str, first)
+                            cam = cam_cache.get(ck)
+                            if cam is None:
+                                folder_path = os.path.join(root_str, first) if first else root_str
+                                bound = binding_map.get(os.path.normcase(os.path.abspath(folder_path)))
+                                cam = bound or fixed_cam or (first or "default")
+                                cam_cache[ck] = cam
                             cams.add(cam)
                             dur = self.durations.get(sid) or (info[1] if info else 60.0)
                             segs.append(Segment(sid, cam, e.path, start, st.st_size, dur,
@@ -1338,6 +1370,7 @@ class App:
         cfg = load_config(cache_dir)
         self.recent: list[str] = [p for p in cfg.get("recent", []) if isinstance(p, str)]
         self.linked_roots: list[dict] = self._norm_linked_roots(cfg.get("linked_roots"))
+        self.camera_bindings: list[dict] = self._norm_camera_bindings(cfg.get("camera_bindings"))
         if root is not None:
             self.set_root(root, wait=True)
         self.maintenance = Maintenance(self)
@@ -1366,6 +1399,32 @@ class App:
             seen.add(key)
             cam = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", str(camera or "")).strip(" .")[:80]
             out.append({"path": str(p), "camera": cam})
+        return out
+
+    @staticmethod
+    def _norm_camera_bindings(raw) -> list[dict]:
+        """摄像头绑定列表，格式 [{path, camera}]：把某个文件夹（或根目录）归到指定摄像头。"""
+        out: list[dict] = []
+        seen: dict[str, int] = {}
+        if not isinstance(raw, list):
+            return out
+        for item in raw:
+            if not isinstance(item, dict):
+                continue
+            path = str(item.get("path") or "").strip()
+            if not path or not os.path.isabs(path):
+                continue
+            cam = _safe_camera_name(item.get("camera"))
+            if not cam:
+                continue
+            p = Path(os.path.normpath(path))
+            key = _norm_real(p)
+            entry = {"path": str(p), "camera": cam}
+            if key in seen:
+                out[seen[key]] = entry
+            else:
+                seen[key] = len(out)
+                out.append(entry)
         return out
 
     @staticmethod
@@ -1401,6 +1460,7 @@ class App:
             cfg["root"] = str(self.root)
         cfg["recent"] = self.recent
         cfg["linked_roots"] = self.linked_roots
+        cfg["camera_bindings"] = self.camera_bindings
         save_config(self.cache_dir, cfg)
 
     def link_root(self, path, camera: str = "", wait: bool = False) -> dict:
@@ -1442,6 +1502,99 @@ class App:
             self.set_root(self.root, wait=wait)
         return self.status()
 
+    def set_camera_bindings(self, items, wait: bool = True) -> dict:
+        """保存「哪个文件夹归哪个摄像头」的手动绑定；同名摄像头会在时间轴和迁移里合并。"""
+        if not self.root:
+            raise RuntimeError("请先选择录像目录")
+        if self.maintenance.running:
+            raise RuntimeError("录像维护任务执行中，请稍候再调整摄像头绑定")
+        roots = self.scan_roots()
+        out: list[dict] = []
+        seen: dict[str, int] = {}
+        for item in (items if isinstance(items, list) else []):
+            if not isinstance(item, dict):
+                raise ValueError("绑定列表格式不正确")
+            raw = str(item.get("path") or "").strip()
+            if not raw:
+                continue
+            cam = _safe_camera_name(item.get("camera"))
+            if not cam:
+                continue  # 留空表示恢复自动识别，不保存显式绑定
+            p = Path(os.path.normpath(os.path.expanduser(raw)))
+            if not p.is_dir():
+                raise ValueError(f"文件夹不存在或已被移除：{raw}")
+            if not path_allowed(p, self.cache_dir):
+                raise PermissionError("只能绑定飞牛「授权目录」中的文件夹")
+            if not any(_path_under(p, r) for r in roots):
+                raise ValueError("只能绑定当前已扫描的录像目录中的文件夹")
+            key = _norm_real(p)
+            entry = {"path": str(p), "camera": cam}
+            if key in seen:
+                out[seen[key]] = entry
+            else:
+                seen[key] = len(out)
+                out.append(entry)
+        self.camera_bindings = out
+        # 新的逐文件夹绑定已经覆盖全部扫描结果；清掉旧版「整目录归入摄像头」兜底，避免留空时又回落
+        for ent in self.linked_roots:
+            ent["camera"] = ""
+        self._save_root_cfg()
+        self.set_root(self.root, wait=wait)
+        return self.status()
+
+    def camera_sources(self) -> dict:
+        """扫描结果：列出每个摄像头文件夹及其当前/自动归属，供「目录与摄像头」设置界面确认。"""
+        root_ok = bool(self.root) and path_allowed(self.root, self.cache_dir)
+        if not root_ok:
+            return {"root": None, "roots": [], "folders": [], "cameras": [],
+                    "scanning": False, "error": ""}
+        idx = self.index
+        segs: list = []
+        if idx is not None:
+            with idx.lock:
+                segs = list(idx.segs)
+        folders: dict[str, dict] = {}
+        for seg in segs:
+            scan_root = str(seg.root or self.root)
+            first = seg.sub.split("/")[0] if "/" in seg.sub else ""
+            folder_path = os.path.join(scan_root, first) if first else scan_root
+            key = os.path.normcase(os.path.abspath(folder_path))
+            item = folders.get(key)
+            if item is None:
+                item = {
+                    "path": str(Path(os.path.normpath(folder_path))),
+                    "root": scan_root, "folder": first,
+                    "detected": first or "default", "camera": seg.cam,
+                    "files": 0, "bytes": 0, "days": set(),
+                }
+                folders[key] = item
+            item["files"] += 1
+            item["bytes"] += int(seg.size or 0)
+            item["days"].add(seg.day)
+            item["camera"] = seg.cam
+        binding_map = {
+            os.path.normcase(os.path.abspath(os.path.normpath(str(b["path"])))): b["camera"]
+            for b in self.camera_bindings
+        }
+        out = []
+        for key, item in folders.items():
+            item["days"] = len(item["days"])
+            item["bound"] = binding_map.get(key, "")
+            out.append(item)
+        out.sort(key=lambda x: (x["root"], x["folder"]))
+        main_root = str(self.root)
+        roots = [{"path": main_root, "kind": "main", "camera": ""}]
+        for ent in self._active_linked_roots():
+            roots.append({"path": ent["path"], "kind": "linked", "camera": ent.get("camera", "")})
+        return {
+            "root": main_root,
+            "roots": roots,
+            "folders": out,
+            "cameras": sorted({f["camera"] for f in out if f.get("camera")}),
+            "scanning": bool(self.scanning),
+            "error": self.scan_error,
+        }
+
     # -- 切换目录 ---------------------------------------------------------
     def set_root(self, path, wait: bool = False) -> dict:
         target = Path(path).expanduser()
@@ -1459,7 +1612,7 @@ class App:
             if self.scanning:
                 raise RuntimeError("正在扫描上一个目录，请稍候")
             self.root = target
-            self.index = Index(target, self.cache_dir, self._active_linked_roots())
+            self.index = Index(target, self.cache_dir, self._active_linked_roots(), self.camera_bindings)
             self.scanning = True
             self.scan_error = ""
 
@@ -1518,7 +1671,7 @@ DEFAULT_MAINT_CONFIG = {
     "compress": {"enabled": False, "time": "02:00", "min_age_days": 3,
                  "height": 480, "crf": 28, "fps": 15, "min_mb": 10},
     "cleanup": {"enabled": False, "time": "03:00", "keep_days": 30, "trash_days": 7,
-                "mode": "recycle", "max_gb": 0},
+                "mode": "recycle", "max_gb": 0, "trash_max_gb": 0},
     "migrate": {"enabled": False, "time": "04:00", "dest": ""},
 }
 HHMM_RE = re.compile(r"^([01]\d|2[0-3]):[0-5]\d$")
@@ -1688,6 +1841,8 @@ class Maintenance:
         merged = {k: dict(v) for k, v in old.items()}
         for k in MT_TASKS:
             merged.setdefault(k, dict(DEFAULT_MAINT_CONFIG[k]))
+            for kk, vv in DEFAULT_MAINT_CONFIG[k].items():
+                merged[k].setdefault(kk, vv)
         if not isinstance(patch, dict):
             raise ValueError("配置格式不正确")
         for task in MT_TASKS:
@@ -1722,6 +1877,7 @@ class Maintenance:
         if cl["mode"] not in ("recycle", "delete"):
             raise ValueError("cleanup.mode 需为 recycle 或 delete")
         cl["max_gb"] = self._num_range(cl.get("max_gb", 0) or 0, 0, 1000000, "录像库容量上限")
+        cl["trash_max_gb"] = self._num_range(cl.get("trash_max_gb", 0) or 0, 0, 1000000, "回收站容量上限")
 
         m = merged["migrate"]
         if not isinstance(m["enabled"], bool):
@@ -1958,9 +2114,18 @@ class Maintenance:
                 hint_files += 1
                 hint_bytes += st.st_size
             total = sum(i["size"] for i in selected)
+            trash_days = int(cfg["trash_days"])
+            trash_max_gb = float(cfg.get("trash_max_gb") or 0)
+            trash_sel = self._select_trash_purge(root, trash_days, trash_max_gb)
             summary = {
                 "files": len(selected), "bytes": total, "conflicts": 0,
-                "keep_days": cfg["keep_days"], "trash_days": cfg["trash_days"],
+                "keep_days": cfg["keep_days"], "trash_days": trash_days,
+                "trash_max_gb": trash_max_gb,
+                "trash_purge": {
+                    "batches": len(trash_sel),
+                    "files": sum(int(b.get("files") or 0) for b in trash_sel),
+                    "bytes": sum(int(b.get("bytes") or 0) for b in trash_sel),
+                },
                 "cutoff": cutoff, "mode": cfg.get("mode", "recycle"),
                 "max_gb": float(cfg.get("max_gb") or 0),
                 "total_bytes": total_lib, "remaining_bytes": remaining_bytes,
@@ -2322,7 +2487,8 @@ class Maintenance:
                 self._job_update(done=deleted, bytes_done=deleted_bytes)
             for sr in self.app.scan_roots():
                 self._prune_empty_dirs(sr)
-            purged = self._purge_expired_trash(root, int(cfg.get("trash_days", 7)))
+            purged = self._purge_expired_trash(root, int(cfg.get("trash_days", 7)),
+                                              float(cfg.get("trash_max_gb") or 0))
             self._rescan(root)
             self._rescan_linked()
             summary = {"files": len(items), "bytes": deleted_bytes, "moved": 0,
@@ -2405,7 +2571,8 @@ class Maintenance:
                 except OSError:
                     pass
             raise
-        purged = self._purge_expired_trash(root, int(cfg.get("trash_days", 7)))
+        purged = self._purge_expired_trash(root, int(cfg.get("trash_days", 7)),
+                                              float(cfg.get("trash_max_gb") or 0))
         self._rescan(root)
         self._rescan_linked()
         summary = {"files": len(ops), "bytes": manifest["bytes"], "moved": len(ops),
@@ -2439,13 +2606,26 @@ class Maintenance:
         out.sort(key=lambda x: x.get("created", 0), reverse=True)
         return out
 
-    def _purge_expired_trash(self, root: Path, days: int) -> dict:
-        rdir = root / RECYCLE_DIR
+    def _select_trash_purge(self, root: Path, days: int, max_gb: float = 0) -> list[dict]:
+        """回收站清理规则：超过保留天数或总大小超过上限，满足任意一条即删除，按最旧批次优先。"""
+        batches = sorted(self._list_trash_batches(root),
+                         key=lambda x: (x.get("created", 0), x.get("id", "")))
+        limit = int(round(float(max_gb or 0) * 1024 ** 3))
+        total = sum(int(b.get("bytes") or 0) for b in batches)
         now = time.time()
+        chosen = []
+        for b in batches:
+            expired = now - b["created"] > days * 86400
+            over_size = limit > 0 and total > limit
+            if expired or over_size:
+                chosen.append(b)
+                total -= int(b.get("bytes") or 0)
+        return chosen
+
+    def _purge_expired_trash(self, root: Path, days: int, max_gb: float = 0) -> dict:
+        rdir = root / RECYCLE_DIR
         purged_files = purged_bytes = 0
-        for b in self._list_trash_batches(root):
-            if now - b["created"] <= days * 86400:
-                continue
+        for b in self._select_trash_purge(root, days, max_gb):
             batch_dir = rdir / b["id"]
             try:
                 m = json.loads((batch_dir / "manifest.json").read_text("utf-8"))
@@ -2474,7 +2654,9 @@ class Maintenance:
         root = self.app.root
         if not root:
             return {}
-        return self._purge_expired_trash(Path(root), int(self.config["cleanup"]["trash_days"]))
+        cl = self.config["cleanup"]
+        return self._purge_expired_trash(Path(root), int(cl["trash_days"]),
+                                         float(cl.get("trash_max_gb") or 0))
 
     def restore_batch(self, batch_id: str) -> dict:
         if not BATCH_ID_RE.match(str(batch_id or "")):
@@ -2870,6 +3052,7 @@ class Maintenance:
             "files": sum(b["files"] for b in batches),
             "bytes": sum(b["bytes"] for b in batches),
             "keep_days": int(cfg["cleanup"]["trash_days"]),
+            "max_gb": float(cfg["cleanup"].get("trash_max_gb") or 0),
         }
         migrations = self._list_migrations()
         return {
@@ -2990,6 +3173,10 @@ class Handler(BaseHTTPRequestHandler):
                 return self._api_root_link()
             if path == "/api/roots/unlink":
                 return self._api_root_unlink()
+            if path == "/api/cameras/bindings":
+                return self._api_cam_bindings()
+            if path == "/api/fs/mkdir":
+                return self._api_fs_mkdir()
             return self._err(404, "未知路径")
         except (BrokenPipeError, ConnectionResetError):
             self.close_connection = True
@@ -3113,6 +3300,7 @@ class Handler(BaseHTTPRequestHandler):
                 "/api/fs/drives": self._api_fs_drives,
                 "/api/fs/list": self._api_fs_list,
                 "/api/fs/open": self._api_open,
+                "/api/cameras/sources": self._api_cam_sources,
                 "/api/maintenance": self._api_mt_status,
             }.get(path)
             if api:
@@ -3159,11 +3347,17 @@ class Handler(BaseHTTPRequestHandler):
     def _api_config(self, q):
         enc = self.app.encoder
         st = self.app.status()
-        try:
-            bound_host, bound_port = self.server.server_address[:2]
-        except Exception:
-            bound_host, bound_port = "127.0.0.1", 8765
-        lan = lan_addresses(bound_port) if bound_host in ("0.0.0.0", "", "::") else []
+        gateway = bool(ThreadingUnixHTTPServer is not None and
+                       isinstance(self.server, ThreadingUnixHTTPServer))
+        if gateway:
+            bound_host, bound_port = "gateway", 0
+            lan = []
+        else:
+            try:
+                bound_host, bound_port = self.server.server_address[:2]
+            except Exception:
+                bound_host, bound_port = "127.0.0.1", 8765
+            lan = lan_addresses(bound_port) if bound_host in ("0.0.0.0", "", "::") else []
         roots = configured_roots()
         labels = root_labels()
         drive_info = []
@@ -3180,6 +3374,8 @@ class Handler(BaseHTTPRequestHandler):
             "error": st["error"],
             "lan": lan,
             "lan_enabled": bool(lan),
+            "gateway": gateway,
+            "local_only": (not gateway) and bound_host in ("127.0.0.1", "localhost", "::1"),
             "restricted": bool(roots),
             "authorized_roots": drive_info,
             "stats": st["stats"] or {
@@ -3375,6 +3571,49 @@ class Handler(BaseHTTPRequestHandler):
                 raise ValueError("缺少目录路径")
             st = self.app.unlink_root(path, wait=True)
             self._json({"ok": True, "status": st})
+        except Exception as exc:
+            return self._mt_fail(exc)
+
+    def _api_cam_sources(self, q):
+        self._json(self.app.camera_sources())
+
+    def _api_cam_bindings(self):
+        if self.app.maintenance.running:
+            return self._err(409, "录像维护任务执行中，请稍候再调整摄像头绑定")
+        try:
+            data = self._read_json_body(limit=262144)
+            items = data.get("bindings")
+            if not isinstance(items, list):
+                raise ValueError("缺少 bindings 列表")
+            st = self.app.set_camera_bindings(items, wait=True)
+            self._json({"ok": True, "status": st, "sources": self.app.camera_sources()})
+        except Exception as exc:
+            return self._mt_fail(exc)
+
+    def _api_fs_mkdir(self):
+        try:
+            data = self._read_json_body()
+            parent_raw = str(data.get("path") or "").strip()
+            if not parent_raw:
+                raise ValueError("缺少父目录路径")
+            name = _safe_new_folder_name(data.get("name"))
+            parent = Path(os.path.normpath(os.path.expanduser(parent_raw)))
+            if not parent.is_dir():
+                raise ValueError("父目录不存在或无权访问")
+            if not path_allowed(parent, self.app.cache_dir):
+                raise PermissionError("只能选择飞牛「授权目录」中的文件夹")
+            if not dir_writable(parent):
+                raise PermissionError("当前目录没有读写权限，不能新建文件夹")
+            target = parent / name
+            if not _path_under(target, parent) or not path_allowed(target, self.app.cache_dir):
+                raise PermissionError("新文件夹不在授权目录内")
+            if target.exists():
+                raise ValueError("同名文件夹已存在")
+            try:
+                target.mkdir()
+            except OSError as exc:
+                raise RuntimeError(f"新建文件夹失败：{exc.strerror or exc}")
+            self._json({"ok": True, "path": str(target), "name": name})
         except Exception as exc:
             return self._mt_fail(exc)
 

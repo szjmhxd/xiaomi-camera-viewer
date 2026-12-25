@@ -407,5 +407,201 @@ class MaintenanceTest(unittest.TestCase):
         self.assertEqual(self.app.index.stats()["files"], 3)
 
 
+class CameraFoldersAndRulesTest(unittest.TestCase):
+    """目录与摄像头设置、回收站容量规则、新建子文件夹与网关提示。"""
+
+    def setUp(self):
+        self._td = tempfile.TemporaryDirectory()
+        self.base = Path(self._td.name)
+        self.root = self.base / "root"
+        self.dest = self.base / "dest"
+        self.cache = self.base / "cache"
+        for name in ("xiaomi", "摄像01", "关联测试"):
+            (self.root / name).mkdir(parents=True, exist_ok=True)
+        self.dest.mkdir(parents=True, exist_ok=True)
+        self.cache.mkdir(parents=True, exist_ok=True)
+        self.now = int(time.time())
+        self._write_clip(self.root / "xiaomi", "2M0S_1700000000.mp4", 1500)
+        self._write_clip(self.root / "摄像01", "2M0S_1700000100.mp4", 2000)
+        self._write_clip(self.root / "关联测试", "2M0S_1700000200.mp4", 3000)
+        self._env = mock.patch.dict(
+            os.environ,
+            {"CAM_ALLOWED_ROOTS": f"{self.root}{os.pathsep}{self.dest}"},
+            clear=False,
+        )
+        self._env.start()
+        self.app = server.App(self.cache, 720, 15, 26, 0, root=self.root)
+        self.app.set_root(self.root, wait=True)
+        self.mt = self.app.maintenance
+
+    def tearDown(self):
+        self.mt.stop_scheduler()
+        self._env.stop()
+        self._td.cleanup()
+
+    @staticmethod
+    def _write_clip(folder: Path, name: str, size: int):
+        p = folder / name
+        p.write_bytes(b"x" * size)
+        ts = 1700000000
+        os.utime(p, (ts, ts))
+
+    def _fake_handler(self, body=None):
+        h = object.__new__(server.Handler)
+        h.app = self.app
+        out = {}
+        def capture(obj, status=200):
+            out.update(status=status, body=obj)
+            return None
+        h._json = capture
+        h._err = lambda code, msg: capture({"error": msg}, status=code)
+        h._read_json_body = lambda limit=None: body if body is not None else {}
+        return h, out
+
+    def test_camera_sources_and_manual_bindings_merge_folders(self):
+        src = self.app.camera_sources()
+        folders = {f["folder"]: f for f in src["folders"]}
+        self.assertEqual(set(folders), {"xiaomi", "摄像01", "关联测试"})
+        self.assertEqual(folders["关联测试"]["camera"], "关联测试")
+        self.assertFalse(folders["关联测试"]["bound"])
+        # 把「关联测试」归入「摄像01」，把「xiaomi」确认成默认摄像头名
+        self.app.set_camera_bindings([
+            {"path": str(self.root / "关联测试"), "camera": "摄像01"},
+            {"path": str(self.root / "xiaomi"), "camera": "xiaomi"},
+        ])
+        src2 = self.app.camera_sources()
+        folders2 = {f["folder"]: f for f in src2["folders"]}
+        self.assertEqual(folders2["关联测试"]["camera"], "摄像01")
+        self.assertEqual(folders2["关联测试"]["bound"], "摄像01")
+        self.assertNotIn("关联测试", src2["cameras"])
+        self.assertEqual(src2["cameras"], ["xiaomi", "摄像01"])
+        seg_cams = sorted(s.cam for s in self.app.index.segs)
+        self.assertEqual(seg_cams, ["xiaomi", "摄像01", "摄像01"])
+        # 配置持久化，重建 App 后仍生效
+        saved = server.load_config(self.cache)
+        self.assertEqual(len(saved["camera_bindings"]), 2)
+        app2 = server.App(self.cache, 720, 15, 26, 0, root=self.root)
+        self.assertEqual(sorted(app2.camera_sources()["cameras"]), ["xiaomi", "摄像01"])
+        # 不在授权目录内或不在扫描根下的目录不能绑定
+        outside = self.base / "outside"
+        outside.mkdir()
+        with self.assertRaises(PermissionError):
+            self.app.set_camera_bindings([{"path": str(outside), "camera": "x"}])
+        with self.assertRaises(ValueError):
+            self.app.set_camera_bindings([{"path": str(self.root / "不存在"), "camera": "x"}])
+
+    def test_trash_capacity_rule_removes_oldest_batches(self):
+        rdir = self.root / server.RECYCLE_DIR
+        def make_batch(name, created, size):
+            d = rdir / name
+            (d / "f").mkdir(parents=True)
+            (d / "f" / "a.mp4").write_bytes(b"z" * 64)
+            (d / "manifest.json").write_text(server.json.dumps({
+                "id": name, "created": created, "status": "done",
+                "ops": [{"rel": "xiaomi/a.mp4", "trash_rel": "f/a.mp4", "size": size}],
+            }), "utf-8")
+            return d
+        mb = 1024 * 1024
+        now = int(time.time())
+        oldest = make_batch("20260101-000001", now - 3 * 86400, 8 * mb)
+        middle = make_batch("20260102-000002", now - 2 * 86400, 8 * mb)
+        newest = make_batch("20260103-000003", now - 1 * 86400, 8 * mb)
+        # 仅超容量（保留天数未超）：上限 20MB，删除最旧一批后（剩 16MB）低于上限即停
+        limit_gb = (20 * mb) / (1024 ** 3)
+        chosen = self.mt._select_trash_purge(self.root, days=30, max_gb=limit_gb)
+        self.assertEqual([b["id"] for b in chosen], ["20260101-000001"])
+        res = self.mt._purge_expired_trash(self.root, days=30, max_gb=limit_gb)
+        self.assertEqual(res["files"], 1)
+        self.assertFalse(oldest.exists())
+        self.assertTrue(middle.exists() and newest.exists())
+        # 超天数：保留天数 2 天，仅超过 2 天的 middle 被清除（newest 未超）
+        res2 = self.mt._purge_expired_trash(self.root, days=2, max_gb=0)
+        self.assertEqual(res2["files"], 1)
+        self.assertFalse(middle.exists())
+        self.assertTrue(newest.exists())
+        # 预览汇总包含回收站容量与待清除批次：新放一批 20MB 旧批次不会被保留
+        make_batch("20260103-000004", now + 1, 20 * mb)
+        self.mt.update_config({"cleanup": {"keep_days": 30, "trash_days": 2, "trash_max_gb": 0}})
+        cl = self.mt.preview("cleanup")
+        self.assertIn("trash_max_gb", cl["summary"])
+        self.assertEqual(cl["summary"]["trash_purge"]["batches"], 0)
+        self.mt.update_config({"cleanup": {"trash_days": 30, "trash_max_gb": 0.02}})
+        cl2 = self.mt.preview("cleanup")
+        self.assertEqual(cl2["summary"]["trash_purge"]["batches"], 1)
+        self.assertEqual(cl2["summary"]["trash_purge"]["files"], 1)
+        # 只清理回收站也允许手动执行（新录像不满足天数与容量规则）
+        self.mt.start_run("cleanup", cl2["id"])
+        end = time.time() + 20
+        while self.mt.running is not None and time.time() < end:
+            time.sleep(0.03)
+        self.assertIsNone(self.mt.running)
+        self.assertEqual(self.mt.history[0]["status"], "done")
+        self.assertFalse(newest.exists())
+        self.assertTrue((rdir / "20260103-000004").exists())
+        self.assertEqual(self.mt.api_state()["trash"]["max_gb"], 0.02)
+        with self.assertRaises(ValueError):
+            self.mt.update_config({"cleanup": {"trash_max_gb": -1}})
+
+    def test_fs_mkdir_creates_folder_and_validates(self):
+        h, out = self._fake_handler({"path": str(self.dest), "name": "摄像头归档"})
+        h._api_fs_mkdir()
+        self.assertEqual(out["status"], 200)
+        new_dir = self.dest / "摄像头归档"
+        self.assertTrue(new_dir.is_dir())
+        self.assertEqual(out["body"]["path"], str(new_dir))
+        # 重名拒绝
+        h, out = self._fake_handler({"path": str(self.dest), "name": "摄像头归档"})
+        h._api_fs_mkdir()
+        self.assertEqual(out["status"], 400)
+        # 非法名称拒绝
+        for bad in ("", ".", "..", ".hidden", "a/b", "a\\b", "a:b", 'a"b'):
+            h, out = self._fake_handler({"path": str(self.dest), "name": bad})
+            h._api_fs_mkdir()
+            self.assertEqual(out["status"], 400, f"应拒绝非法名称 {bad!r}")
+        # 授权目录外拒绝
+        outside = self.base / "outside"
+        outside.mkdir()
+        h, out = self._fake_handler({"path": str(outside), "name": "x"})
+        h._api_fs_mkdir()
+        self.assertEqual(out["status"], 403)
+        self.assertFalse((outside / "x").exists())
+        # 无写权限拒绝
+        with mock.patch.object(server, "dir_writable", return_value=False):
+            h, out = self._fake_handler({"path": str(self.dest), "name": "只读目录"})
+            h._api_fs_mkdir()
+        self.assertEqual(out["status"], 403)
+        self.assertFalse((self.dest / "只读目录").exists())
+
+    def test_config_reports_gateway_without_localhost_tip(self):
+        class FakeUnixServer:
+            pass
+        with mock.patch.object(server, "ThreadingUnixHTTPServer", FakeUnixServer):
+            h, out = self._fake_handler()
+            h.server = FakeUnixServer()
+            h._api_config({})
+        self.assertEqual(out["status"], 200)
+        cfg = out["body"]
+        self.assertTrue(cfg["gateway"])
+        self.assertFalse(cfg["local_only"])
+        self.assertEqual(cfg["lan"], [])
+        # 普通局域网监听：不是网关模式，也不提示仅本机可访问
+        class FakeLanServer:
+            server_address = ("0.0.0.0", 8765)
+        h2, out2 = self._fake_handler()
+        h2.server = FakeLanServer()
+        h2._api_config({})
+        cfg2 = out2["body"]
+        self.assertFalse(cfg2["gateway"])
+        self.assertFalse(cfg2["local_only"])
+        # 显式只监听 127.0.0.1：local_only 为真
+        class FakeLocalServer:
+            server_address = ("127.0.0.1", 8765)
+        h3, out3 = self._fake_handler()
+        h3.server = FakeLocalServer()
+        h3._api_config({})
+        self.assertFalse(out3["body"]["gateway"])
+        self.assertTrue(out3["body"]["local_only"])
+
+
 if __name__ == "__main__":
     unittest.main()

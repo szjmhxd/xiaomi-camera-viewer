@@ -9,7 +9,7 @@
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
   const el = {
-    video: $("#video"), player: $("#player"),
+    video: $("#video"), player: $("#player"), stage: $("#stage"),
     cover: $("#playerCover"), bigPlay: $("#playerBigPlay"), hint: $("#playerHint"),
     msg: $("#playerMsg"), msgText: $("#msgText"), msgSpin: $("#msgSpin"),
     badge: $("#playerBadge"), osd: $("#osd"),
@@ -40,10 +40,9 @@
     camSwitchModal: $("#camSwitchModal"), camSwitchClose: $("#camSwitchClose"),
     camSwitchList: $("#camSwitchList"), camSwitchSetup: $("#camSwitchSetup"), camSwitchDone: $("#camSwitchDone"),
     mtOpenCameras: $("#mtOpenCameras"),
-    multiBtn: $("#btnMulti"), multiModal: $("#multiModal"), multiClose: $("#multiClose"),
-    multiSub: $("#multiSub"), multiPlay: $("#multiPlay"), multiClock: $("#multiClock"),
-    multiSeek: $("#multiSeek"), multiMode: $("#multiMode"), multiRate: $("#multiRate"),
-    multiAdd: $("#multiAdd"), multiGrid: $("#multiGrid"), multiTip: $("#multiTip"),
+    multiBtn: $("#btnMulti"), multiStage: $("#multiStage"), multiMsg: $("#multiMsg"),
+    multiClose: $("#multiClose"), multiSub: $("#multiSub"), multiFollowAll: $("#multiFollowAll"),
+    multiAdd: $("#multiAdd"), multiGrid: $("#multiGrid"),
     refresh: $("#btnRefresh"), folder2: $("#btnFolder2"), folder: $("#btnFolder"),
     side: $("#side"), sideOpen: $("#btnSideOpen"), sideClose: $("#btnSideClose"),
     // 文件夹选择器
@@ -115,9 +114,8 @@
     mt: { state: null, camera: "", plans: {}, timer: null, open: false, busy: false, pollBusy: false,
           previewing: null, tab: "compress", lastFinished: null, confirmResolve: null,
           prevFocus: null, msgTimer: null, globalRunning: null, globalTimer: null },
-    multi: { open: false, cams: [], groups: {}, tiles: [], time: 0, playing: false,
-             rate: 1, sync: true, timer: null, lastTick: 0, nextTileId: 1,
-             prevFocus: null, seekTimer: null },
+    multi: { open: false, cams: [], groups: {}, allSegs: [], tiles: [], time: 0, playing: false,
+             started: false, rate: 1, timer: null, lastTick: 0, nextTileId: 1 },
     cam: { open: false, data: null, loading: false, saving: false, dirty: false,
            timer: null, prevFocus: null },
     fs: { path: "", dirs: [], selected: -1, mode: "root", onPick: null, writable: false, mkdirBusy: false },
@@ -167,7 +165,15 @@
   };
 
   let toastTimer = null;
+  let multiToastTimer = null;
   function toast(text, ms = 2200) {
+    if (multiActive() && el.multiMsg) {
+      el.multiMsg.textContent = text;
+      el.multiMsg.hidden = false;
+      clearTimeout(multiToastTimer);
+      multiToastTimer = setTimeout(() => { el.multiMsg.hidden = true; }, ms);
+      return;
+    }
     el.msgText.textContent = text;
     el.msgSpin.classList.add("off");
     el.msg.classList.remove("hide");
@@ -267,7 +273,12 @@
     el.folder.classList.toggle("empty", !name);
     if (el.folder2) el.folder2.textContent = cams.length > 1 ? "切换摄像头" : "设置绑定目录";
     S.folder = name;
-    if (el.multiBtn) el.multiBtn.hidden = cams.length <= 1;
+    if (el.multiBtn) {
+      el.multiBtn.hidden = cams.length <= 1;
+      const on = multiActive();
+      el.multiBtn.textContent = on ? "退出多画面" : "多画面";
+      el.multiBtn.classList.toggle("on", on);
+    }
     renderEncoder();
   }
 
@@ -506,15 +517,22 @@
     const posKey = `cam.pos.${S.folder || "default"}.${date}`;
     const lastPos = Number(localStorage.getItem(posKey) || 0);
     const start = lastPos > 0 && lastPos < DAY ? lastPos : S.segs[0].s;
+    if (multiActive()) { await multiReloadDay(false); return; }
     await seekTo(start, autoplay);
   }
 
   /* --------------------------- 时间段查找 --------------------------- */
+  // 单摄像头时是当前摄像头片段；多画面时是各摄像头片段的并集，底部时间轴统一控制所有画面。
+  function tlSegs() {
+    return (S.multi && S.multi.open) ? S.multi.allSegs : S.segs;
+  }
+
   function indexAt(T) {
-    let lo = 0, hi = S.segs.length - 1;
+    const segs = tlSegs();
+    let lo = 0, hi = segs.length - 1;
     while (lo <= hi) {
       const mid = (lo + hi) >> 1;
-      const s = S.segs[mid];
+      const s = segs[mid];
       if (T < s.s) hi = mid - 1;
       else if (T >= s.s + s.t) lo = mid + 1;
       else return mid;
@@ -522,34 +540,37 @@
     return -1;
   }
 
-  function nextAfter(T) {
-    let lo = 0, hi = S.segs.length - 1, res = -1;
+  function nextAfter(T, list) {
+    const segs = list || tlSegs();
+    let lo = 0, hi = segs.length - 1, res = -1;
     while (lo <= hi) {
       const mid = (lo + hi) >> 1;
-      if (S.segs[mid].s + S.segs[mid].t > T) { res = mid; hi = mid - 1; }
+      if (segs[mid].s + segs[mid].t > T) { res = mid; hi = mid - 1; }
       else lo = mid + 1;
     }
     return res;
   }
 
   function gapStatus(T) {
-    const j = nextAfter(T);
+    const segs = tlSegs();
+    const j = nextAfter(T, segs);
     if (j >= 0) {
-      const gap = S.segs[j].s - T;
+      const gap = segs[j].s - T;
       const mins = gap >= 60 ? `（${Math.round(gap / 60)} 分钟后）` : "";
-      return `此处无录像 · 下一段 ${hms(S.segs[j].s)}${mins}`;
+      return `此处无录像 · 下一段 ${hms(segs[j].s)}${mins}`;
     }
     let prev = null;
-    for (let i = S.segs.length - 1; i >= 0; i--) {
-      if (S.segs[i].s <= T) { prev = S.segs[i]; break; }
+    for (let i = segs.length - 1; i >= 0; i--) {
+      if (segs[i].s <= T) { prev = segs[i]; break; }
     }
-    if (!prev) prev = S.segs[S.segs.length - 1];
+    if (!prev) prev = segs[segs.length - 1];
     return prev ? `此处无录像 · 上一段结束于 ${hms(prev.s + prev.t)}` : "此处无录像";
   }
 
   /* 拖动 / 定位预览：只移动游标和时间文字，不触发加载与转码 */
   function previewAt(T) {
-    if (!S.segs.length) return;
+    const segs = tlSegs();
+    if (!segs.length) return;
     T = Math.max(0, Math.min(DAY - 1, T));
     S.tlPos = T;
     el.cursor.hidden = false;
@@ -558,7 +579,7 @@
     paintCursor(T);
     const i = indexAt(T);
     if (i >= 0) {
-      const seg = S.segs[i];
+      const seg = segs[i];
       el.tlGap.textContent =
         `片段内 ${hms(Math.max(0, T - seg.s))} / ${hms(seg.t)}${seg.cached ? " · 已缓存" : ""}`;
     } else {
@@ -584,6 +605,10 @@
   }
 
   async function seekTo(T, autoplay) {
+    if (multiActive()) {
+      multiSeekFromBottom(T, autoplay !== false);
+      return;
+    }
     if (!S.segs.length) return;
     T = Math.max(0, Math.min(DAY - 1, T));
     const i = indexAt(T);
@@ -758,6 +783,7 @@
   }
 
   function currentAbs() {
+    if (multiActive()) return S.multi.time;
     if (S.gapPos != null) return S.gapPos;
     if (S.idx < 0) return S.tlPos || 0;
     const seg = S.segs[S.idx];
@@ -766,6 +792,7 @@
   }
 
   async function goNext() {
+    if (multiActive()) return multiMasterStep(1);
     if (resumeFromGap()) return;
     if (S.idx < 0) {
       if (S.segs.length) return startSeg(0, 0, true);
@@ -776,6 +803,7 @@
   }
 
   async function goPrev() {
+    if (multiActive()) return multiMasterStep(-1);
     if (S.gapPos != null) {
       const T = S.gapPos;
       let prev = -1;
@@ -795,6 +823,7 @@
 
   /* ----------------------------- 播放控制 --------------------------- */
   function togglePlay() {
+    if (multiActive()) { multiMasterToggle(); return; }
     if (S.gapPos != null) { resumeFromGap(); return; }
     if (S.idx < 0) {
       if (S.segs.length) startSeg(0, 0, true);
@@ -831,9 +860,10 @@
   }
 
   function updatePlayBtn() {
-    el.play.textContent = S.playing ? "⏸" : "▶";
-    el.play.title = S.playing ? "暂停 (空格)" : "播放 (空格)";
-    el.play.setAttribute("aria-label", S.playing ? "暂停" : "播放");
+    const playing = multiActive() ? S.multi.playing : S.playing;
+    el.play.textContent = playing ? "⏸" : "▶";
+    el.play.title = playing ? "暂停 (空格)" : "播放 (空格)";
+    el.play.setAttribute("aria-label", playing ? "暂停" : "播放");
   }
 
   function updateBadge() {
@@ -852,6 +882,7 @@
   }
 
   function updateClock() {
+    if (multiActive()) return;
     if (S.idx < 0) return;
     const t = currentAbs();
     S.tlPos = t;
@@ -1043,13 +1074,14 @@
       const x = Math.round((t - S.view.s) * per) + 0.5;
       g.beginPath(); g.moveTo(x, 0); g.lineTo(x, h); g.stroke();
     }
-    if (!S.segs.length) { S.blocks = []; drawOverview(); return; }
+    const segs = tlSegs();
+    if (!segs.length) { S.blocks = []; drawOverview(); return; }
 
     // 合并相邻片段（间隔 ≤2 秒视为连续），避免 1 分钟碎片画成一条细线。
     // 已缓存与未缓存的块用不同透明度：缓存过的更亮，一眼能看出哪些能秒开。
     const blocks = [];
     let cur = null;
-    for (const s of S.segs) {
+    for (const s of segs) {
       const e = s.s + s.t;
       const cached = !!s.cached;
       if (cur && cur.cached === cached && s.s - cur.e <= 2) cur.e = Math.max(cur.e, e);
@@ -1111,6 +1143,7 @@
     }
 
     function commitScrub(T) {
+      if (multiActive()) { multiSeekFromBottom(T, true); return; }
       const i = indexAt(T);
       if (i >= 0) seekTo(T, true);
       else positionEmpty(T);
@@ -1817,6 +1850,13 @@
   }
 
   function applyRate(r) {
+    if (multiActive()) {
+      S.multi.rate = r;
+      for (const t of S.multi.tiles) { if (t.video) t.video.playbackRate = r; }
+      el.rateSel.value = String(r);
+      multiUpdateStageBar();
+      return;
+    }
     S.rate = r;
     el.video.playbackRate = r;
     el.rateSel.value = String(r);
@@ -1826,8 +1866,8 @@
     el.play.onclick = togglePlay;
     el.prev.onclick = goPrev;
     el.next.onclick = goNext;
-    el.back10.onclick = () => seekTo(currentAbs() - 10, S.playing);
-    el.fwd10.onclick = () => seekTo(currentAbs() + 10, S.playing);
+    el.back10.onclick = () => seekTo(currentAbs() - 10, multiActive() ? S.multi.playing : S.playing);
+    el.fwd10.onclick = () => seekTo(currentAbs() + 10, multiActive() ? S.multi.playing : S.playing);
 
     el.rateSel.addEventListener("change", () => {
       applyRate(Number(el.rateSel.value) || 1);
@@ -1841,6 +1881,7 @@
     };
 
     el.shot.onclick = () => {
+      if (multiActive()) return toast("多画面下暂不支持截图，切回单摄像头后可以截图", 2400);
       const v = el.video;
       if (!v.videoWidth) return toast("画面还没准备好");
       const c = document.createElement("canvas");
@@ -1856,7 +1897,10 @@
 
     el.full.onclick = () => {
       if (document.fullscreenElement) document.exitFullscreen();
-      else if (el.player.requestFullscreen) el.player.requestFullscreen();
+      else {
+        const target = multiActive() ? el.stage : el.player;
+        if (target && target.requestFullscreen) target.requestFullscreen();
+      }
     };
 
     el.jump.addEventListener("keydown", (e) => {
@@ -1917,13 +1961,12 @@
         if (e.key === "Escape") closeFolderPicker();
         return;
       }
-      if (el.multiModal && el.multiModal.hidden === false) {
+      if (multiActive()) {
         if (e.key === "Escape") { multiClose(); return; }
         if (e.target && e.target.closest && e.target.closest("input, textarea, select")) return;
-        if (e.key === " ") { e.preventDefault(); multiTogglePlay(); return; }
-        if (S.multi.sync && e.key === "ArrowLeft") { multiSeekMaster(S.multi.time - 10, true); return; }
-        if (S.multi.sync && e.key === "ArrowRight") { multiSeekMaster(S.multi.time + 10, true); return; }
-        return;
+        if (e.key === " ") { e.preventDefault(); togglePlay(); return; }
+        if (e.key === "ArrowLeft") { e.preventDefault(); multiSeekFromBottom(S.multi.time - 10, S.multi.playing); return; }
+        if (e.key === "ArrowRight") { e.preventDefault(); multiSeekFromBottom(S.multi.time + 10, S.multi.playing); return; }
       }
       if (el.mtModal && el.mtModal.hidden === false) {
         if (e.key === "Escape") closeMaintenance();
@@ -1934,8 +1977,8 @@
       if (k === " ") { e.preventDefault(); togglePlay(); }
       else if (k === "ArrowLeft") { e.preventDefault(); goPrev(); }
       else if (k === "ArrowRight") { e.preventDefault(); goNext(); }
-      else if (k === "j" || k === "J") seekTo(currentAbs() - 10, S.playing);
-      else if (k === "l" || k === "L") seekTo(currentAbs() + 10, S.playing);
+      else if (k === "j" || k === "J") seekTo(currentAbs() - 10, multiActive() ? S.multi.playing : S.playing);
+      else if (k === "l" || k === "L") seekTo(currentAbs() + 10, multiActive() ? S.multi.playing : S.playing);
       else if (k === "f" || k === "F") el.full.click();
       else if (k === "m" || k === "M") el.mute.click();
       else if (/^[1-9]$/.test(k)) {
@@ -2900,7 +2943,7 @@
       if (S.cfg.scanning) { await pollScan(); return; }
       resetPlayer();
       await loadDays();
-      if (multiActive()) await multiReloadDay();
+      // selectDay 结尾已根据 multiActive() 刷新多画面，这里不再重复请求
     } catch (e) {
       toast(`刷新录像库失败：${e.message}`, 4000);
     }
@@ -3268,6 +3311,7 @@
   async function switchCamera(name) {
     if (!name) return;
     const changed = name !== S.camCur;
+    if (changed && multiActive()) multiClose();
     S.camCur = name;
     S.camChosen = true;
     try { localStorage.setItem("cam.camera", name); } catch (_) {}
@@ -3286,7 +3330,6 @@
       el.days.innerHTML = "";
       drawTimeline();
       await loadDays();
-      if (multiActive()) await multiReloadDay();
       if (S.mt.open) refreshMt(true);
     }
   }
@@ -3494,7 +3537,20 @@
   }
 
   /* ----------------------------- 多画面回放 -------------------------- */
+  /* 主播放区直接切分成多个摄像头画面（同一页面，不是弹窗/新窗口）：
+   * - 底部主时间轴及底部播放、前后段、±10 秒、倍速统一控制所有画面；
+   * - 鼠标移到（或键盘聚焦）某个画面上，底部浮出该画面独立控制条：播放/暂停 + 独立时间轴 + 跟随底部；
+   * - 一旦操作某个画面的独立控制条，该画面进入「独立」状态，不再跟随底部；点「跟随底部」或再操作
+   *   底部时间轴即可让它重新同步。 */
   function multiActive() { return !!(S.multi && S.multi.open); }
+
+  const MULTI_QUALITY = {
+    "360": { label: "流畅 360p", h: 360 },
+    "480": { label: "标准 480p", h: 480 },
+    "720": { label: "高清 720p", h: 720 },
+  };
+  const MULTI_SIZE = { normal: "标准大小", wide: "窗口放大" };
+  const MULTI_MAX = 8;
 
   function multiIndexAt(list, T) {
     let lo = 0, hi = list.length - 1;
@@ -3508,608 +3564,827 @@
     return -1;
   }
 
-  function multiNextAfter(list, T) {
-    let lo = 0, hi = list.length - 1, res = -1;
+  function multiFindCamSeg(list, T) {
+    let lo = 0, hi = list.length - 1;
     while (lo <= hi) {
       const mid = (lo + hi) >> 1;
-      if (list[mid].s > T + 0.05) { res = mid; hi = mid - 1; }
-      else lo = mid + 1;
+      const s = list[mid];
+      if (T < s.s) hi = mid - 1;
+      else if (T >= s.s + s.t) lo = mid + 1;
+      else return mid;
     }
-    return res;
+    return -1;
   }
 
-  function multiBuildGroups(segs) {
+  function multiBuildDay(segments) {
     const groups = {};
-    for (const s of segs || []) {
-      const cam = s.cam || "默认摄像头";
+    for (const s of segments || []) {
+      const cam = s.cam || s.camera || "未命名";
       if (!groups[cam]) groups[cam] = [];
       groups[cam].push(s);
     }
-    for (const cam of Object.keys(groups)) groups[cam].sort((a, b) => a.s - b.s);
-    const cams = Object.keys(groups).sort((a, b) => a.localeCompare(b, "zh-Hans-CN"));
-    return { cams, groups };
-  }
-
-  function multiSetOverlay(tile, text) {
-    const t = String(text || "");
-    if (tile.overlayText === t) return;
-    tile.overlayText = t;
-    tile.el.overlayText.textContent = t;
-    tile.el.overlay.classList.toggle("show", !!t);
+    const cams = Object.keys(groups).sort((a, b) => a.localeCompare(b, "zh"));
+    for (const c of cams) groups[c].sort((a, b) => a.s - b.s);
+    // 所有摄像头录像的并集，作为底部统一时间轴的控制范围
+    const raw = [];
+    for (const c of cams) for (const s of groups[c]) raw.push({ s: s.s, e: s.s + s.t });
+    raw.sort((a, b) => a.s - b.s);
+    const all = [];
+    for (const r of raw) {
+      const last = all[all.length - 1];
+      if (last && r.s <= last.s + last.t + 2) {
+        last.t = Math.max(last.s + last.t, r.e) - last.s;
+      } else {
+        all.push({ s: r.s, t: r.e - r.s, cached: false, union: true });
+      }
+    }
+    return { cams, groups, allSegs: all };
   }
 
   function multiSetStatus(tile, text) {
-    if (tile.statusText === text) return;
-    tile.statusText = text;
-    tile.el.status.textContent = text;
+    if (tile.statusText && tile.statusText.textContent !== text) tile.statusText.textContent = text;
+  }
+
+  function multiSetOverlay(tile, text) {
+    if (!tile.overlay || !tile.overlayText) return;
+    tile.overlayText.textContent = text || "";
+    tile.overlay.classList.toggle("show", !!text);
+  }
+
+  function multiUpdateTileIndep(tile) {
+    if (!tile || !tile.wrap) return;
+    tile.wrap.classList.toggle("indep", !!tile.indep);
+    tile.follow.classList.toggle("on", !!tile.indep);
+    tile.follow.textContent = tile.indep ? "跟随底部" : "跟随中";
+    tile.follow.title = tile.indep ? "让这个画面重新跟随底部时间轴" : "这个画面正在跟随底部时间轴";
+  }
+
+  function multiUpdateTileUI(tile) {
+    if (!tile || !tile.scrub) return;
+    const t = tile.indep ? tile.time : S.multi.time;
+    if (!tile.dragging) tile.scrub.value = String(Math.floor(clamp(t, 0, DAY - 1)));
+    const txt = hms(t);
+    if (tile.clock.textContent !== txt) tile.clock.textContent = txt;
+    const icon = tile.playing ? "❚❚" : "▶";
+    if (tile.playBtn.textContent !== icon) tile.playBtn.textContent = icon;
+    tile.playBtn.setAttribute("aria-label", tile.playing ? "暂停这个画面" : "播放这个画面");
+    tile.playBtn.title = tile.playing ? "暂停这个画面（独立控制）" : "播放这个画面（独立控制）";
+    tile.wrap.classList.toggle("playing", !!tile.playing);
   }
 
   function multiClearStream(tile) {
-    const v = tile.video;
-    if (v) {
-      try { v.pause(); } catch (_) {}
-      try { v.removeAttribute("src"); v.load(); } catch (_) {}
-    }
+    if (!tile || !tile.video) return;
+    tile.wantPlay = false;
+    try { tile.video.pause(); } catch (_) {}
+    tile.video.removeAttribute("src");
+    try { tile.video.load(); } catch (_) {}
+    tile.video.classList.remove("show");
     tile.currentSegId = null;
     tile.loadedQuality = null;
+    tile.loadOffset = 0;
     tile.hasSrc = false;
     tile.loading = false;
-    tile.wantPlay = false;
-    tile.el.video.classList.remove("show");
+    tile.posterKey = null;
+    tile.retryAt = 0;
   }
 
   function multiShowPoster(tile, seg, offset) {
-    multiClearStream(tile);
-    const key = `${seg.id}|${Number(offset).toFixed(1)}`;
+    if (tile.hasSrc || tile.currentSegId) multiClearStream(tile);
+    tile.wantPlay = false;
+    tile.playing = false;
+    tile.video.classList.remove("show");
+    const key = `${seg.id}|${offset.toFixed(1)}`;
     if (tile.posterKey !== key) {
+      const tok = (tile.posterTok = (tile.posterTok || 0) + 1);
       tile.posterKey = key;
-      tile.el.poster.onload = () => {
-        if (tile.posterKey === key) tile.el.poster.classList.add("show");
+      tile.poster.classList.remove("show");
+      multiSetOverlay(tile, "正在准备画面…");
+      tile.poster.onload = () => {
+        if (tile.posterTok === tok && !tile.wantPlay) {
+          tile.poster.classList.add("show");
+          multiSetOverlay(tile, "");
+        }
       };
-      tile.el.poster.onerror = () => { tile.el.poster.classList.remove("show"); };
-      tile.el.poster.src = url(`/api/thumb?id=${encodeURIComponent(seg.id)}&t=${(offset + 0.35).toFixed(2)}`);
+      tile.poster.onerror = () => {
+        if (tile.posterTok === tok) {
+          tile.poster.classList.remove("show");
+          multiSetOverlay(tile, "暂无缩略图\n点击播放即可从这一刻查看画面");
+        }
+      };
+      tile.poster.src = url(`/api/thumb?id=${encodeURIComponent(seg.id)}&t=${(offset + 0.6).toFixed(2)}`);
+    } else {
+      if (tile.poster.complete && tile.poster.naturalWidth) {
+        multiSetOverlay(tile, "");
+        tile.poster.classList.add("show");
+      } else if (!tile.poster.complete) {
+        multiSetOverlay(tile, "正在准备画面…");
+      }
     }
-    tile.el.poster.classList.add("show");
-    multiSetOverlay(tile, "");
-    multiSetStatus(tile, "已暂停，点击播放");
+    multiSetStatus(tile, tile.indep ? "独立控制 · 已定位" : "已定位 · 可播放");
   }
 
-  function multiLoadTile(tile, seg, offset, desiredPlay) {
-    const v = tile.video;
-    tile.posterKey = null;
-    tile.el.poster.classList.remove("show");
+  function multiLoadTile(tile, seg, offset) {
+    const m = S.multi;
+    const q = MULTI_QUALITY[tile.quality] || MULTI_QUALITY["360"];
     tile.currentSegId = seg.id;
     tile.loadedQuality = tile.quality;
     tile.loadOffset = offset;
     tile.hasSrc = true;
     tile.loading = true;
-    tile.wantPlay = !!desiredPlay;
+    tile.wantPlay = true;
     tile.retryAt = 0;
-    tile.el.video.classList.add("show");
-    multiSetOverlay(tile, desiredPlay ? "加载中…" : "定位中…");
-    multiSetStatus(tile, "加载中…");
+    tile.lastReloadAt = performance.now();
+    tile.video.playbackRate = m.rate;
+    multiSetOverlay(tile, "加载中…");
+    multiSetStatus(tile, tile.indep ? "独立控制 · 加载中…" : "加载中…");
+    tile.video.src = url(`/api/stream?id=${encodeURIComponent(seg.id)}&ss=${offset.toFixed(2)}&h=${q.h}`);
+    tile.video.load();
+    const p = tile.video.play();
+    if (p && p.catch) p.catch(() => {});
+  }
+
+  function multiTileSync(tile, t, desiredPlay, force = false) {
+    if (!S.multi.open || !tile || !tile.video) return;
+    if (tile.dragging) return;
+    const now = performance.now();
+    if (tile.retryAt && now < tile.retryAt) return;
+    t = clamp(t, 0, DAY - 1);
+    const list = tile.segList || [];
+    const i = multiFindCamSeg(list, t);
+    if (i < 0) {
+      if (tile.hasSrc || tile.currentSegId) multiClearStream(tile);
+      tile.poster.classList.remove("show");
+      tile.video.classList.remove("show");
+      multiSetStatus(tile, "无录像");
+      multiSetOverlay(tile, `${tile.cam} 在这个时间点没有录像\n拖动时间轴找有录像的时间，或用下方主时间轴统一换时间`);
+      return;
+    }
+    const seg = list[i];
+    const offset = clamp(t - seg.s, 0, Math.max(0, seg.t - 0.25));
+    const same = tile.hasSrc && tile.currentSegId === seg.id && tile.loadedQuality === tile.quality;
+    if (!desiredPlay) {
+      tile.time = t;
+      tile.playing = false;
+      tile.wantPlay = false;
+      // 暂停时保留当前视频帧（不重载、不黑屏），只有换段/拖动/切换清晰度才回退到缩略图
+      if (!force && same && !tile.loading && tile.video.readyState >= 2) {
+        try { tile.video.pause(); } catch (_) {}
+        tile.video.classList.add("show");
+        tile.poster.classList.remove("show");
+        multiSetOverlay(tile, "");
+        multiSetStatus(tile, tile.indep ? "独立控制 · 已暂停" : "已暂停");
+        return;
+      }
+      multiShowPoster(tile, seg, offset);
+      return;
+    }
+    if (!same || force) {
+      multiLoadTile(tile, seg, offset);
+      return;
+    }
+    tile.wantPlay = true;
+    tile.playing = true;
+    const v = tile.video;
     v.playbackRate = S.multi.rate;
-    v.src = url(`/api/stream?id=${encodeURIComponent(seg.id)}&ss=${offset.toFixed(2)}&h=${tile.quality}`);
-    v.load();
-    if (desiredPlay) {
+    multiSetOverlay(tile, "");
+    // 只有画面确实在顺畅播放时才纠正明显漂移；缓冲/加载中不重载，避免一直「缓冲中」闪烁
+    if (!tile.loading && !v.ended && now - (tile.lastReloadAt || 0) > 8000 && v.readyState >= 3 && !v.seeking) {
+      const est = seg.s + tile.loadOffset + (v.currentTime || 0);
+      if (Math.abs(est - t) > 10) {
+        tile.lastReloadAt = now;
+        multiLoadTile(tile, seg, offset);
+        return;
+      }
+    }
+    if (!tile.loading && v.paused && !v.ended && v.readyState >= 2) {
       const p = v.play();
       if (p && p.catch) p.catch(() => {});
     }
   }
 
-  function multiTileSync(tile, t, desiredPlay, force = false) {
-    if (!tile.el || !tile.video) return;
-    if (tile.retryAt && performance.now() < tile.retryAt) return;
-    t = Math.max(0, Math.min(DAY - 1, t));
-    tile.el.clock.textContent = hms(t);
-    if (!S.multi.sync) {
-      if (tile.el.scrub && document.activeElement !== tile.el.scrub) tile.el.scrub.value = String(Math.floor(t));
-    }
-    const list = tile.segList || [];
-    const i = multiIndexAt(list, t);
-    if (i < 0) {
-      if (tile.hasSrc || tile.currentSegId) multiClearStream(tile);
-      tile.posterKey = null;
-      tile.el.poster.classList.remove("show");
-      tile.el.video.classList.remove("show");
-      const ni = multiNextAfter(list, t);
-      multiSetOverlay(tile, "此摄像头在该时段无录像" + (ni >= 0 ? `\n下一段 ${hms(list[ni].s)}` : ""));
-      multiSetStatus(tile, "无录像");
-      return;
-    }
-    const seg = list[i];
-    const offset = Math.max(0, Math.min(t - seg.s, Math.max(0, seg.t - 0.2)));
-    const same = tile.currentSegId === seg.id && tile.loadedQuality === tile.quality && tile.hasSrc;
-    if (!desiredPlay) {
-      if (!same || force || tile.hasSrc) {
-        multiShowPoster(tile, seg, offset);
-      } else if (tile.posterKey !== `${seg.id}|${Number(offset).toFixed(1)}`) {
-        multiShowPoster(tile, seg, offset);
-      }
-      return;
-    }
-    if (!same || force) {
-      multiLoadTile(tile, seg, offset, true);
-      return;
-    }
-    tile.wantPlay = true;
-    if (tile.video.readyState >= 2) {
-      const est = tile.loadOffset + (tile.video.currentTime || 0);
-      if (Math.abs(est - t) > 6) {
-        multiLoadTile(tile, seg, offset, true);
-        return;
-      }
-    }
-    if (tile.video.playbackRate !== S.multi.rate) tile.video.playbackRate = S.multi.rate;
-    multiSetOverlay(tile, "");
-    if (tile.video.paused && !tile.loading) {
-      const p = tile.video.play();
-      if (p && p.catch) p.catch(() => {});
-    }
-  }
-
-  function multiUpdateTileControls(tile) {
-    if (!tile.el) return;
-    if (tile.el.playBtn) tile.el.playBtn.textContent = tile.playing ? "❚❚" : "▶";
-    if (tile.el.scrub && document.activeElement !== tile.el.scrub) {
-      tile.el.scrub.value = String(Math.floor(tile.time || 0));
-    }
-    tile.el.wrap.classList.toggle("playing", !!tile.playing);
-  }
-
-  function multiCreateTileEl(tile) {
+  function multiCreateTile(cam, quality, size) {
+    const m = S.multi;
+    const id = m.nextTileId++;
     const wrap = document.createElement("div");
     wrap.className = "mv-tile";
-    wrap.dataset.id = String(tile.id);
-    wrap.dataset.size = tile.size;
-    const camOpts = S.multi.cams.map((c) =>
-      `<option value="${esc(c)}"${c === tile.cam ? " selected" : ""}>${esc(c)}</option>`).join("");
-    wrap.innerHTML = `
-      <div class="mv-head">
-        <select class="mv-cam" aria-label="选择摄像头">${camOpts}</select>
-        <select class="mv-quality" aria-label="该画面清晰度">
-          <option value="360"${tile.quality === "360" ? " selected" : ""}>流畅 360p</option>
-          <option value="480"${tile.quality === "480" ? " selected" : ""}>标准 480p</option>
-          <option value="720"${tile.quality === "720" ? " selected" : ""}>高清 720p</option>
-        </select>
-        <select class="mv-size" aria-label="该画面窗口大小">
-          <option value="normal"${tile.size === "normal" ? " selected" : ""}>标准大小</option>
-          <option value="wide"${tile.size === "wide" ? " selected" : ""}>放大窗口</option>
-        </select>
-        <button class="icon-btn mv-remove" type="button" title="移除画面" aria-label="移除这个画面">✕</button>
+    wrap.dataset.tile = String(id);
+    wrap.dataset.size = MULTI_SIZE[size] ? size : "normal";
+    const camOpts = m.cams.map((c) =>
+      `<option value="${esc(c)}"${c === cam ? " selected" : ""}>${esc(c)}</option>`).join("");
+    const qOpts = Object.entries(MULTI_QUALITY).map(([k, v]) =>
+      `<option value="${k}"${k === quality ? " selected" : ""}>${esc(v.label)}</option>`).join("");
+    const sOpts = Object.entries(MULTI_SIZE).map(([k, v]) =>
+      `<option value="${k}"${k === size ? " selected" : ""}>${esc(v)}</option>`).join("");
+    wrap.innerHTML =
+      `<div class="mv-head">
+        <select class="mv-cam" aria-label="选择这个画面的摄像头">${camOpts}</select>
+        <select class="mv-quality" aria-label="画面清晰度">${qOpts}</select>
+        <select class="mv-size" aria-label="窗口大小">${sOpts}</select>
+        <button class="icon-btn mv-remove" type="button" title="移除这个画面" aria-label="移除这个画面">✕</button>
       </div>
       <div class="mv-screen">
         <img class="mv-poster" alt="" draggable="false">
-        <video class="mv-video" playsinline muted preload="metadata"></video>
-        <div class="mv-overlay"><span class="mv-overlay-text">${S.multi.sync ? "点击 ▶ 开始" : "点该画面 ▶ 播放"}</span></div>
-      </div>
-      <div class="mv-foot">
-        <span class="mv-status">等待播放</span>
-        <span class="mv-tile-clock">${hms(tile.time)}</span>
-        <div class="mv-indep-controls">
-          <button class="pill mv-tile-play" type="button" title="播放/暂停该画面" aria-label="播放或暂停该画面">▶</button>
-          <input class="mv-scrub" type="range" min="0" max="86399" step="1" value="${Math.floor(tile.time)}" aria-label="该画面时间">
+        <video class="mv-video" muted playsinline preload="auto"></video>
+        <div class="mv-overlay"><span class="mv-overlay-text"></span></div>
+        <div class="mv-status"><span class="mv-status-dot"></span><span class="mv-status-text">等待播放</span></div>
+        <div class="mv-float">
+          <button class="mv-play" type="button" title="独立播放这个画面" aria-label="独立播放或暂停这个画面">▶</button>
+          <span class="mv-clock">00:00:00</span>
+          <input class="mv-scrub" type="range" min="0" max="${DAY - 1}" step="1" value="0" aria-label="这个画面的独立时间轴">
+          <button class="mv-follow" type="button" title="这个画面正在跟随底部时间轴">跟随中</button>
         </div>
       </div>`;
-    el.multiGrid.appendChild(wrap);
-    tile.el = {
-      wrap, video: wrap.querySelector(".mv-video"), poster: wrap.querySelector(".mv-poster"),
+    const tile = {
+      id, cam, quality: MULTI_QUALITY[quality] ? quality : "360", size: MULTI_SIZE[size] ? size : "normal",
+      indep: false, time: m.time, playing: false, started: m.started, dragging: false,
+      segList: m.groups[cam] || [], currentSegId: null, loadedQuality: null, loadOffset: 0,
+      hasSrc: false, loading: false, wantPlay: false, posterKey: null, posterTok: 0,
+      retryAt: 0, lastReloadAt: 0, dragTimer: null,
+      wrap,
+      camSel: wrap.querySelector(".mv-cam"), qualitySel: wrap.querySelector(".mv-quality"),
+      sizeSel: wrap.querySelector(".mv-size"), removeBtn: wrap.querySelector(".mv-remove"),
+      poster: wrap.querySelector(".mv-poster"), video: wrap.querySelector(".mv-video"),
       overlay: wrap.querySelector(".mv-overlay"), overlayText: wrap.querySelector(".mv-overlay-text"),
-      status: wrap.querySelector(".mv-status"), clock: wrap.querySelector(".mv-tile-clock"),
-      playBtn: wrap.querySelector(".mv-tile-play"), scrub: wrap.querySelector(".mv-scrub"),
-      cam: wrap.querySelector(".mv-cam"), quality: wrap.querySelector(".mv-quality"),
-      size: wrap.querySelector(".mv-size"), remove: wrap.querySelector(".mv-remove"),
+      statusText: wrap.querySelector(".mv-status-text"), playBtn: wrap.querySelector(".mv-play"),
+      clock: wrap.querySelector(".mv-clock"), scrub: wrap.querySelector(".mv-scrub"),
+      follow: wrap.querySelector(".mv-follow"),
     };
-    tile.video = tile.el.video;
-    tile.overlayText = S.multi.sync ? "点击 ▶ 开始" : "点该画面 ▶ 播放";
-    tile.el.overlayText.textContent = tile.overlayText;
-    tile.el.overlay.classList.add("show");
-
-    tile.el.cam.onchange = () => {
-      tile.cam = tile.el.cam.value;
-      tile.segList = S.multi.groups[tile.cam] || [];
-      tile.time = S.multi.sync ? S.multi.time : tile.time;
-      tile.started = false;
-      tile.playing = false;
+    const v = tile.video;
+    tile.camSel.onchange = () => {
+      tile.cam = tile.camSel.value;
+      tile.segList = m.groups[tile.cam] || [];
+      tile.indep = false;
+      tile.time = m.time; tile.playing = m.playing; tile.started = m.started; tile.dragging = false;
+      clearTimeout(tile.dragTimer);
       multiClearStream(tile);
       tile.posterKey = null;
-      tile.el.poster.classList.remove("show");
-      multiSetOverlay(tile, S.multi.sync ? "点击 ▶ 开始" : "点该画面 ▶ 播放");
-      multiSetStatus(tile, "等待播放");
-      multiSetOverlay(tile, tile.overlayText);
-      multiUpdateTileControls(tile);
-      multiUpdateToolbar();
+      tile.poster.removeAttribute("src");
+      tile.poster.classList.remove("show");
+      multiUpdateTileIndep(tile);
+      multiUpdateTileUI(tile);
+      if (m.started && m.playing) multiTileSync(tile, m.time, true, true);
+      else multiTileSync(tile, m.time, false, true);
+      multiUpdateStageBar();
     };
-    tile.el.quality.onchange = () => {
-      tile.quality = tile.el.quality.value;
-      const t = S.multi.sync ? S.multi.time : tile.time;
-      tile.started = true;
+    tile.qualitySel.onchange = () => {
+      tile.quality = MULTI_QUALITY[tile.qualitySel.value] ? tile.qualitySel.value : "360";
+      tile.currentSegId = null; tile.loadedQuality = null; tile.hasSrc = false; tile.loading = false; tile.wantPlay = false;
       tile.posterKey = null;
-      multiTileSync(tile, t, S.multi.sync ? S.multi.playing : tile.playing, true);
+      const t = tile.indep ? tile.time : m.time;
+      const want = tile.indep ? tile.playing : (m.started && m.playing);
+      if (want) multiTileSync(tile, t, true, true);
+      else multiTileSync(tile, t, false, true);
+      multiUpdateTileUI(tile);
     };
-    tile.el.size.onchange = () => {
-      tile.size = tile.el.size.value;
-      tile.el.wrap.dataset.size = tile.size;
+    tile.sizeSel.onchange = () => {
+      tile.size = MULTI_SIZE[tile.sizeSel.value] ? tile.sizeSel.value : "normal";
+      wrap.dataset.size = tile.size;
     };
-    tile.el.remove.onclick = () => multiRemoveTile(tile);
-    tile.el.playBtn.onclick = () => {
-      if (S.multi.sync) return;
-      tile.playing = !tile.playing;
+    tile.removeBtn.onclick = () => multiRemoveTile(tile);
+    tile.playBtn.onclick = () => multiToggleTilePlay(tile);
+    tile.follow.onclick = () => multiFollowTile(tile);
+    tile.scrub.addEventListener("pointerdown", () => {
+      if (!tile.indep) multiDetachTile(tile);
+      tile.dragging = true;
+      clearTimeout(tile.dragTimer);
+    });
+    tile.scrub.addEventListener("input", () => {
+      if (!tile.indep) multiDetachTile(tile);
+      tile.dragging = true;
+      clearTimeout(tile.dragTimer);
+      tile.dragTimer = setTimeout(() => { tile.dragging = false; }, 350);
+      tile.time = clamp(Number(tile.scrub.value) || 0, 0, DAY - 1);
+      tile.clock.textContent = hms(tile.time);
+    });
+    tile.scrub.addEventListener("change", () => {
+      clearTimeout(tile.dragTimer);
+      tile.dragging = false;
+      tile.time = clamp(Number(tile.scrub.value) || 0, 0, DAY - 1);
       tile.started = true;
-      if (tile.playing) multiTileSync(tile, tile.time, true, false);
-      else {
-        try { tile.video.pause(); } catch (_) {}
-        multiTileSync(tile, tile.time, false, false);
-      }
-      multiUpdateTileControls(tile);
-      multiUpdateToolbar();
-    };
-    tile.el.scrub.oninput = () => {
-      if (S.multi.sync) return;
-      tile.time = Math.max(0, Math.min(DAY - 1, Number(tile.el.scrub.value) || 0));
-      tile.el.clock.textContent = hms(tile.time);
-    };
-    tile.el.scrub.onchange = () => {
-      if (S.multi.sync) return;
-      tile.time = Math.max(0, Math.min(DAY - 1, Number(tile.el.scrub.value) || 0));
-      tile.started = true;
+      if (!tile.indep) multiDetachTile(tile);
       multiTileSync(tile, tile.time, tile.playing, true);
-    };
-    tile.video.addEventListener("loadeddata", () => {
-      tile.loading = false;
-      multiSetOverlay(tile, "");
-      tile.el.video.classList.add("show");
-      if (tile.wantPlay) {
-        multiSetStatus(tile, "播放中");
-        const p = tile.video.play();
-        if (p && p.catch) p.catch(() => {});
-      } else {
-        multiSetStatus(tile, "已暂停");
-      }
+      multiUpdateTileUI(tile);
+      multiUpdateStageBar();
     });
-    tile.video.addEventListener("playing", () => {
-      tile.loading = false;
-      multiSetOverlay(tile, "");
-      multiSetStatus(tile, "播放中");
-    });
-    tile.video.addEventListener("waiting", () => {
-      if (tile.hasSrc) multiSetStatus(tile, "缓冲中…");
-    });
-    tile.video.addEventListener("error", () => {
+    v.addEventListener("loadeddata", () => {
       if (!tile.hasSrc) return;
       tile.loading = false;
-      tile.hasSrc = false;
-      tile.currentSegId = null;
-      tile.loadedQuality = null;
-      tile.retryAt = performance.now() + 3000;
-      multiSetStatus(tile, "加载失败，稍后重试");
-      multiSetOverlay(tile, "加载失败，稍后重试");
-    });
-    tile.video.addEventListener("ended", () => {
-      tile.loading = false;
-      if (!S.multi.sync && tile.playing) {
-        tile.time = Math.min(DAY - 1, tile.time + 0.05);
+      multiSetOverlay(tile, "");
+      tile.poster.classList.remove("show");
+      v.classList.add("show");
+      if (tile.wantPlay) {
+        multiSetStatus(tile, tile.indep ? "独立控制 · 播放中" : "播放中");
+        v.playbackRate = m.rate;
+        const p = v.play();
+        if (p && p.catch) p.catch(() => {});
+      } else {
+        multiSetStatus(tile, tile.indep ? "独立控制 · 已暂停" : "已暂停");
       }
     });
-    multiUpdateTileControls(tile);
+    v.addEventListener("playing", () => {
+      if (!tile.hasSrc) return;
+      tile.loading = false;
+      multiSetOverlay(tile, "");
+      tile.poster.classList.remove("show");
+      v.classList.add("show");
+      multiSetStatus(tile, tile.indep ? "独立控制 · 播放中" : "播放中");
+    });
+    v.addEventListener("waiting", () => {
+      if (tile.wantPlay && tile.hasSrc) multiSetStatus(tile, "缓冲中…");
+    });
+    v.addEventListener("error", () => {
+      if (!tile.hasSrc) return;
+      tile.loading = false;
+      tile.hasSrc = false; tile.currentSegId = null; tile.loadedQuality = null;
+      tile.retryAt = performance.now() + 5000;
+      v.classList.remove("show");
+      multiSetStatus(tile, "加载失败");
+      multiSetOverlay(tile, "这一路加载失败，稍后自动重试");
+    });
+    v.addEventListener("ended", () => {
+      tile.loading = false;
+      if (tile.wantPlay) multiSetStatus(tile, "等待下一段");
+      else multiSetStatus(tile, "已暂停");
+    });
+    return tile;
   }
 
-  function multiAddTile(cam, quality = "360", size = "normal", fromButton = false) {
+  function multiUpdateStageBar() {
     const m = S.multi;
-    const limit = Math.min(8, m.cams.length);
-    if (m.tiles.length >= limit) {
-      if (fromButton) toast(limit >= 8 ? "最多同时显示 8 个画面" : "所有摄像头都已在画面中");
+    if (!el.multiSub) return;
+    const indep = m.tiles.filter((t) => t.indep).length;
+    el.multiSub.textContent = `${m.cams.length} 个摄像头 · 底部时间轴统一控制 · 悬停画面可独立控制`;
+    el.multiSub.title = el.multiSub.textContent;
+    const canAdd = m.tiles.length < Math.min(MULTI_MAX, m.cams.length);
+    if (el.multiAdd) {
+      el.multiAdd.disabled = !canAdd;
+      el.multiAdd.title = canAdd ? "再添加一个摄像头画面"
+        : (m.tiles.length >= MULTI_MAX ? "最多同时显示 8 个画面" : "所有摄像头都已在画面中");
+    }
+    if (el.multiFollowAll) {
+      el.multiFollowAll.disabled = indep === 0;
+      el.multiFollowAll.textContent = indep ? `全部跟随底部 (${indep})` : "全部跟随底部";
+    }
+    if (el.multiGrid) el.multiGrid.dataset.count = String(m.tiles.length);
+    if (el.multiBtn) {
+      el.multiBtn.textContent = "退出多画面";
+      el.multiBtn.classList.add("on");
+      el.multiBtn.hidden = false;
+    }
+    if (el.rateSel) el.rateSel.value = String(m.rate);
+  }
+
+  function multiUpdateBottomClock() {
+    const m = S.multi;
+    if (!m.open) return;
+    S.tlPos = m.time;
+    el.tlClock.textContent = hms(m.time);
+    el.osd.textContent = S.date ? `${S.date} ${hms(m.time)}` : hms(m.time);
+    el.cursor.hidden = false;
+    paintCursor(m.time);
+    if (m.playing) followCursor(m.time);
+    const indep = m.tiles.filter((t) => t.indep).length;
+    if (indep) el.tlGap.textContent = `多画面 · ${indep} 个画面独立控制，${m.tiles.length - indep} 个跟随底部时间轴`;
+    else el.tlGap.textContent = `多画面 · ${m.tiles.length} 个画面统一跟随底部时间轴`;
+  }
+
+  function multiDisposeAll() {
+    const m = S.multi;
+    for (const tile of m.tiles) {
+      clearTimeout(tile.dragTimer);
+      try { tile.video.pause(); } catch (_) {}
+      tile.video.removeAttribute("src");
+      try { tile.video.load(); } catch (_) {}
+    }
+    m.tiles = [];
+    if (el.multiGrid) el.multiGrid.innerHTML = "";
+  }
+
+  function multiAddTile(cam, quality = "360", size = "normal", announce = false, sync = true) {
+    const m = S.multi;
+    if (!cam || !m.cams.includes(cam)) return null;
+    if (m.tiles.length >= Math.min(MULTI_MAX, m.cams.length)) {
+      if (announce) {
+        toast(m.tiles.length >= MULTI_MAX ? "最多同时显示 8 个画面" : "所有摄像头都已在画面中");
+      }
       return null;
     }
-    if (!m.cams.includes(cam)) cam = m.cams[0];
-    if (!cam) return null;
-    const tile = {
-      id: m.nextTileId++, cam, quality: String(quality), size: size === "wide" ? "wide" : "normal",
-      segList: m.groups[cam] || [], time: m.time, playing: false, started: false,
-      currentSegId: null, loadedQuality: null, loadOffset: 0, hasSrc: false, loading: false,
-      wantPlay: false, posterKey: null, retryAt: 0, statusText: "", overlayText: "",
-    };
+    const tile = multiCreateTile(cam, quality, size);
     m.tiles.push(tile);
-    multiCreateTileEl(tile);
-    multiUpdateAddBtn();
+    el.multiGrid.appendChild(tile.wrap);
+    multiUpdateTileIndep(tile);
+    multiUpdateTileUI(tile);
+    if (sync) {
+      if (m.started && m.playing) multiTileSync(tile, m.time, true, true);
+      else multiTileSync(tile, m.time, false, true);
+    }
+    multiUpdateStageBar();
     return tile;
   }
 
   function multiRemoveTile(tile) {
-    if (S.multi.tiles.length <= 1) return toast("至少保留一个画面");
-    const i = S.multi.tiles.indexOf(tile);
-    if (i < 0) return;
-    if (tile.video) { try { tile.video.pause(); tile.video.removeAttribute("src"); tile.video.load(); } catch (_) {} }
-    tile.el.wrap.remove();
-    S.multi.tiles.splice(i, 1);
-    multiUpdateAddBtn();
-    multiUpdateToolbar();
+    const m = S.multi;
+    if (m.tiles.length <= 1) {
+      toast("至少保留一个画面，可点「退出多画面」回到单画面");
+      return;
+    }
+    const idx = m.tiles.indexOf(tile);
+    if (idx < 0) return;
+    m.tiles.splice(idx, 1);
+    clearTimeout(tile.dragTimer);
+    try { tile.video.pause(); } catch (_) {}
+    tile.video.removeAttribute("src");
+    try { tile.video.load(); } catch (_) {}
+    tile.wrap.remove();
+    multiUpdateStageBar();
   }
 
-  function multiUpdateAddBtn() {
-    if (!el.multiAdd) return;
+  function multiDetachTile(tile) {
     const m = S.multi;
-    const limit = Math.min(8, m.cams.length);
-    el.multiAdd.disabled = m.tiles.length >= limit;
-    el.multiAdd.title = m.tiles.length >= limit
-      ? (limit >= 8 ? "最多同时显示 8 个画面" : "所有摄像头都已在画面中")
-      : "再添加一个摄像头画面";
+    if (!tile || tile.indep) return;
+    tile.indep = true;
+    tile.time = m.time;
+    tile.playing = m.playing;
+    tile.started = true;
+    multiUpdateTileIndep(tile);
+    multiUpdateStageBar();
   }
 
-  function multiUpdateToolbar() {
+  function multiFollowTile(tile) {
     const m = S.multi;
-    const activePlay = m.sync ? m.playing : m.tiles.some((t) => t.playing);
-    if (el.multiPlay) {
-      el.multiPlay.textContent = activePlay ? "❚❚" : "▶";
-      el.multiPlay.setAttribute("aria-label", activePlay ? "暂停全部画面" : "播放全部画面");
-      el.multiPlay.title = activePlay ? "暂停全部画面" : "播放全部画面";
-    }
-    if (el.multiSeek) {
-      el.multiSeek.disabled = !m.sync;
-      el.multiSeek.value = String(Math.floor(m.time));
-    }
-    if (el.multiClock) el.multiClock.textContent = m.sync ? hms(m.time) : "各自播放";
-    if (el.multiMode) el.multiMode.value = m.sync ? "sync" : "indep";
-    if (el.multiRate) el.multiRate.value = String(m.rate);
-    if (el.multiGrid) {
-      el.multiGrid.classList.toggle("indep", !m.sync);
-      el.multiGrid.dataset.count = String(m.tiles.length);
-    }
-    if (el.multiSub) {
-      el.multiSub.textContent = `${S.date || ""} · ${m.cams.length} 个摄像头 · ${S.segs.length} 个片段 · `
-        + (m.sync ? "同步回放（跟随主时间轴）" : "各自独立播放（每路有独立播放键和滑条）");
-    }
-    m.tiles.forEach(multiUpdateTileControls);
+    if (!tile || !tile.indep) return;
+    tile.indep = false;
+    tile.time = m.time; tile.playing = m.playing; tile.started = m.started;
+    tile.dragging = false;
+    clearTimeout(tile.dragTimer);
+    multiUpdateTileIndep(tile);
+    multiTileSync(tile, m.time, m.started && m.playing, true);
+    multiUpdateTileUI(tile);
+    multiUpdateStageBar();
+    multiUpdateBottomClock();
   }
 
-  function multiSeekMaster(t, load) {
+  function multiToggleTilePlay(tile) {
     const m = S.multi;
-    m.time = Math.max(0, Math.min(DAY - 1, t));
-    el.multiClock.textContent = hms(m.time);
-    if (!m.sync) return;
-    m.started = true;
-    if (load) {
-      for (const tile of m.tiles) multiTileSync(tile, m.time, m.playing, true);
+    if (!tile) return;
+    if (!tile.indep) {
+      tile.indep = true;
+      tile.time = m.time;
+      tile.playing = m.playing;
+      tile.started = true;
+      multiUpdateTileIndep(tile);
     }
-  }
-
-  function multiTogglePlay() {
-    const m = S.multi;
-    if (!m.tiles.length) return;
-    if (m.sync) {
-      if (m.playing) {
-        m.playing = false;
-        for (const tile of m.tiles) multiTileSync(tile, m.time, false, false);
-      } else {
-        m.playing = true;
-        m.started = true;
-        m.lastTick = performance.now();
-        for (const tile of m.tiles) {
-          tile.started = true;
-          multiTileSync(tile, m.time, true, false);
+    tile.started = true;
+    tile.dragging = false;
+    clearTimeout(tile.dragTimer);
+    tile.playing = !tile.playing;
+    if (tile.playing) {
+      // 停在空档时点播放：跳到自己下一段有录像的位置
+      if (multiIndexAt(tile.segList || [], tile.time) < 0) {
+        const j = nextAfter(tile.time, tile.segList || []);
+        if (j < 0) {
+          tile.playing = false;
+          multiUpdateTileUI(tile);
+          multiUpdateStageBar();
+          multiUpdateBottomClock();
+          toast(`${tile.cam} 在这个时间之后没有录像了`, 2400);
+          return;
         }
+        tile.time = tile.segList[j].s;
       }
+      multiTileSync(tile, tile.time, true, false);
     } else {
-      const anyPlaying = m.tiles.some((t) => t.playing);
-      for (const tile of m.tiles) {
-        tile.playing = !anyPlaying;
-        tile.started = true;
-        if (tile.playing) multiTileSync(tile, tile.time, true, false);
-        else {
-          try { tile.video.pause(); } catch (_) {}
-          multiTileSync(tile, tile.time, false, false);
-        }
+      tile.wantPlay = false;
+      try { tile.video.pause(); } catch (_) {}
+      multiTileSync(tile, tile.time, false, false);
+    }
+    multiUpdateTileUI(tile);
+    multiUpdateStageBar();
+    multiUpdateBottomClock();
+  }
+
+  function multiUnifyAll(t) {
+    const m = S.multi;
+    let changed = false;
+    for (const tile of m.tiles) {
+      if (tile.indep) { tile.indep = false; changed = true; multiUpdateTileIndep(tile); }
+      tile.time = t;
+      tile.playing = m.playing;
+      tile.started = m.started;
+      tile.dragging = false;
+      clearTimeout(tile.dragTimer);
+    }
+    if (changed) multiUpdateStageBar();
+  }
+
+  /* 底部主时间轴 / 底部播放 / ±10 秒 / 前后段：统一控制所有画面并让独立画面重新跟随底部 */
+  function multiSeekFromBottom(T, play) {
+    const m = S.multi;
+    if (!m.open) return;
+    T = clamp(T, 0, DAY - 1);
+    const has = multiIndexAt(m.allSegs, T) >= 0;
+    m.started = true;
+    m.time = T;
+    m.playing = has ? !!play : false;
+    m.lastTick = performance.now();
+    multiUnifyAll(T);
+    for (const tile of m.tiles) {
+      tile.time = T; tile.playing = m.playing; tile.started = true;
+      multiTileSync(tile, T, m.playing, true);
+      multiUpdateTileUI(tile);
+    }
+    updatePlayBtn();
+    multiUpdateBottomClock();
+    multiUpdateStageBar();
+    if (!has) toast(gapStatus(T), 2600);
+  }
+
+  function multiMasterToggle() {
+    const m = S.multi;
+    if (!m.open) return;
+    const want = !m.playing;
+    if (want && multiIndexAt(m.allSegs, m.time) < 0) {
+      const j = nextAfter(m.time, m.allSegs);
+      if (j < 0) { toast("已经是最后一段，可以点上一段或拖动时间轴"); return; }
+      m.time = m.allSegs[j].s;
+    }
+    m.started = true;
+    m.playing = want;
+    m.lastTick = performance.now();
+    multiUnifyAll(m.time);
+    for (const tile of m.tiles) {
+      tile.time = m.time; tile.playing = want; tile.started = true;
+      // 暂停时原地保留画面帧；播放时从当前位置加载/继续
+      multiTileSync(tile, m.time, want, false);
+      multiUpdateTileUI(tile);
+    }
+    updatePlayBtn();
+    multiUpdateBottomClock();
+    multiUpdateStageBar();
+  }
+
+  function multiMasterStep(dir) {
+    const m = S.multi;
+    if (!m.open || !m.allSegs.length) return;
+    const list = m.allSegs;
+    const T = m.time;
+    const i = multiIndexAt(list, T);
+    let target;
+    if (dir > 0) {
+      if (i >= 0) target = i + 1;
+      else target = nextAfter(T, list);
+      if (target < 0 || target >= list.length) { toast("已经是最后一段"); return; }
+    } else {
+      if (i >= 0) target = (T - list[i].s > 3 || i === 0) ? i : i - 1;
+      else {
+        const j = nextAfter(T, list);
+        target = j < 0 ? list.length - 1 : Math.max(0, j - 1);
       }
     }
-    m.lastTick = performance.now();
-    multiUpdateToolbar();
+    multiSeekFromBottom(list[target].s, true);
   }
 
   function multiTick() {
     const m = S.multi;
     if (!m.open) return;
     const now = performance.now();
-    const dt = Math.min(0.6, Math.max(0, (now - (m.lastTick || now)) / 1000));
+    const dt = Math.min(0.75, Math.max(0, (now - (m.lastTick || now)) / 1000));
     m.lastTick = now;
-    if (m.sync) {
-      if (!m.started) {
-        if (el.multiClock) el.multiClock.textContent = hms(m.time);
-        return;
-      }
-      if (m.playing) {
-        m.time += dt * m.rate;
-        if (m.time >= DAY - 1) {
-          m.time = DAY - 1;
-          m.playing = false;
-        }
-        for (const tile of m.tiles) multiTileSync(tile, m.time, m.playing, false);
-      } else {
-        for (const tile of m.tiles) multiTileSync(tile, m.time, false, false);
-      }
-      if (el.multiSeek) el.multiSeek.value = String(Math.floor(m.time));
-      if (el.multiClock) el.multiClock.textContent = hms(m.time);
-      if (m.playing === false && el.multiPlay) {
-        el.multiPlay.textContent = "▶";
-        el.multiPlay.setAttribute("aria-label", "播放全部画面");
-        el.multiPlay.title = "播放全部画面";
-      }
-      return;
-    }
-    // 独立播放：每个窗口各自推进时间
-    for (const tile of m.tiles) {
-      if (!tile.started) continue;
-      if (tile.playing) {
-        tile.time = Math.min(DAY - 1, tile.time + dt * m.rate);
-        let list = tile.segList || [];
-        let i = multiIndexAt(list, tile.time);
-        if (i < 0) {
-          const ni = multiNextAfter(list, tile.time);
-          if (ni >= 0 && list[ni].s - tile.time <= 5) {
-            tile.time = list[ni].s;
-            i = ni;
+    if (m.started && m.playing) {
+      let nextT = m.time + dt * m.rate;
+      const i = multiIndexAt(m.allSegs, m.time);
+      let jumpedTo = -1;
+      if (i >= 0) {
+        const seg = m.allSegs[i];
+        if (nextT >= seg.s + seg.t - 0.15) {
+          if (i + 1 < m.allSegs.length) {
+            jumpedTo = m.allSegs[i + 1].s;
+            nextT = jumpedTo;
           } else {
-            tile.playing = false;
-            multiTileSync(tile, tile.time, false, false);
-            multiUpdateTileControls(tile);
-            continue;
+            // 已是当天最后一段：播到段尾停下，保留最后一帧
+            nextT = Math.min(DAY - 1, Math.max(seg.s, seg.s + seg.t - 0.05));
+            m.time = nextT;
+            m.playing = false;
           }
         }
-        multiTileSync(tile, tile.time, true, false);
-        multiUpdateTileControls(tile);
-      } else {
-        tile.el.clock.textContent = hms(tile.time);
       }
+      if (jumpedTo >= 0) {
+        // 主时间轴自动跳下一段：只带动跟随底部的画面，独立控制的画面保持自己的播放进度
+        m.time = jumpedTo;
+        for (const tile of m.tiles) {
+          if (tile.indep) { multiUpdateTileUI(tile); continue; }
+          tile.time = m.time;
+          tile.playing = true;
+          tile.started = true;
+          multiTileSync(tile, m.time, true, true);
+          multiUpdateTileUI(tile);
+        }
+        updatePlayBtn();
+        multiUpdateBottomClock();
+        return;
+      }
+      if (m.playing) m.time = clamp(nextT, 0, DAY - 1);
+      if (m.time >= DAY - 1) m.playing = false;
     }
-    multiUpdateToolbar();
+    for (const tile of m.tiles) {
+      if (tile.dragging) { multiUpdateTileUI(tile); continue; }
+      if (tile.indep) {
+        if (tile.started && tile.playing) {
+          let nt = clamp(tile.time + dt * m.rate, 0, DAY - 1);
+          const i = multiIndexAt(tile.segList || [], tile.time);
+          if (i >= 0) {
+            const seg = tile.segList[i];
+            if (nt >= seg.s + seg.t - 0.15) {
+              if (i + 1 < tile.segList.length) {
+                // 独立画面播到段尾：自动跳到这个摄像头的下一段录像
+                tile.time = tile.segList[i + 1].s;
+                multiTileSync(tile, tile.time, true, true);
+                multiUpdateTileUI(tile);
+                continue;
+              }
+              tile.time = Math.min(DAY - 1, Math.max(seg.s, seg.s + seg.t - 0.05));
+              tile.playing = false;
+              multiTileSync(tile, tile.time, false, false);
+              multiUpdateTileUI(tile);
+              continue;
+            }
+          }
+          tile.time = nt;
+          multiTileSync(tile, tile.time, true, false);
+        } else {
+          multiTileSync(tile, tile.time, false, false);
+        }
+      } else {
+        tile.time = m.time;
+        tile.playing = m.playing;
+        tile.started = m.started;
+        multiTileSync(tile, m.time, m.started && m.playing, false);
+      }
+      multiUpdateTileUI(tile);
+    }
+    updatePlayBtn();
+    multiUpdateBottomClock();
   }
 
-  function multiDisposeAll() {
-    for (const tile of S.multi.tiles) {
-      if (tile.video) {
-        try { tile.video.pause(); tile.video.removeAttribute("src"); tile.video.load(); } catch (_) {}
-      }
-      if (tile.el && tile.el.wrap) tile.el.wrap.remove();
-    }
-    S.multi.tiles = [];
-    if (el.multiGrid) el.multiGrid.innerHTML = "";
+  function multiDisposeAllSafe() {
+    if (S.multi.timer) { clearInterval(S.multi.timer); S.multi.timer = null; }
+    multiDisposeAll();
   }
 
   async function multiOpen() {
-    if (S.multi.open) return;
-    if (!S.date) {
-      toast("请先选择一个有录像的日期，再打开多画面回放", 3500);
+    if (multiActive()) return;
+    if (!S.date) return toast("请先选择一个有录像的日期，再打开多画面回放", 3500);
+    let data;
+    try { data = await api(`/api/day?date=${encodeURIComponent(S.date)}`); }
+    catch (e) { toast(`读取多画面录像失败：${e.message}`, 4000); return; }
+    if (multiActive()) return;
+    const built = multiBuildDay(data.segments || []);
+    if (built.cams.length < 2) {
+      toast("当前日期至少要有两个摄像头有录像才能使用多画面", 3200);
       return;
     }
-    const date = S.date;
-    let allSegs = S.segs;
-    if (cameraMulti()) {
-      try {
-        const d = await api(`/api/day?date=${date}`);
-        allSegs = d.segments || [];
-      } catch (e) {
-        return toast(`读取多摄像头录像失败：${e.message}`, 4000);
-      }
-    }
-    const { cams, groups } = multiBuildGroups(allSegs);
-    if (!cams.length) return toast("当前日期没有摄像头录像");
     const m = S.multi;
-    m.prevFocus = document.activeElement;
-    m.cams = cams;
-    m.groups = groups;
-    m.time = Math.max(0, Math.min(DAY - 1, S.tlPos || S.segs[0].s));
-    m.playing = false;
-    m.rate = 1;
-    m.sync = true;
-    m.started = false;
-    m.nextTileId = 1;
-    multiDisposeAll();
-    el.multiMode.value = "sync";
-    el.multiRate.value = "1";
-    el.multiModal.hidden = false;
-    el.side.classList.remove("open");
+    const startT = clamp(S.tlPos != null ? S.tlPos : currentAbs(), 0, DAY - 1);
+    // 暂停并隐藏单画面播放器，把解码资源让给多画面
+    S.playing = false; S.wantPlay = false;
+    try { el.video.pause(); } catch (_) {}
+    S.gapPos = null;
+    S.tlPos = startT;
     m.open = true;
-    for (const cam of cams.slice(0, Math.min(4, cams.length))) {
-      multiAddTile(cam, "360", "normal", false);
-    }
-    multiUpdateToolbar();
-    multiUpdateAddBtn();
+    m.cams = built.cams; m.groups = built.groups; m.allSegs = built.allSegs;
+    m.time = multiIndexAt(m.allSegs, startT) >= 0 ? startT : (m.allSegs[0]?.s || 0);
+    m.playing = false; m.started = false;
+    m.rate = Number(el.rateSel.value) || S.rate || 1;
     m.lastTick = performance.now();
-    if (m.timer) clearInterval(m.timer);
-    m.timer = setInterval(multiTick, 200);
-    setTimeout(() => { try { el.multiClose.focus(); } catch (_) {} }, 40);
+    m.nextTileId = 1;
+    m.tiles = [];
+    if (el.multiGrid) el.multiGrid.innerHTML = "";
+    document.body.classList.add("multi-mode");
+    el.multiStage.hidden = false;
+    el.side.classList.remove("open");
+    const defs = m.cams.slice(0, Math.min(4, MULTI_MAX));
+    defs.sort((a, b) => (a === S.camCur ? -1 : 0) - (b === S.camCur ? -1 : 0));
+    for (const c of defs) multiAddTile(c, "360", "normal", false, false);
+    drawTimeline();
+    updateZoomUi();
+    for (const tile of m.tiles) {
+      multiUpdateTileIndep(tile);
+      multiUpdateTileUI(tile);
+      multiTileSync(tile, m.time, false, true);
+    }
+    updatePlayBtn();
+    multiUpdateBottomClock();
+    multiUpdateStageBar();
+    if (!m.timer) m.timer = setInterval(multiTick, 200);
   }
 
   function multiClose() {
     const m = S.multi;
     if (!m.open) return;
+    const endT = clamp(m.time, 0, DAY - 1);
+    multiDisposeAllSafe();
     m.open = false;
-    if (m.timer) { clearInterval(m.timer); m.timer = null; }
-    multiDisposeAll();
-    el.multiModal.hidden = true;
-    if (m.prevFocus && m.prevFocus.focus) {
-      try { m.prevFocus.focus(); } catch (_) {}
+    m.playing = false; m.started = false;
+    document.body.classList.remove("multi-mode");
+    if (el.multiStage) el.multiStage.hidden = true;
+    if (el.multiMsg) el.multiMsg.hidden = true;
+    if (document.fullscreenElement && document.fullscreenElement === el.stage) {
+      try { document.exitFullscreen(); } catch (_) {}
     }
+    // 底部倍速沿用多画面设置
+    S.rate = m.rate || S.rate || 1;
+    el.video.playbackRate = S.rate;
+    el.rateSel.value = String(S.rate);
+    if (el.multiBtn) { el.multiBtn.textContent = "多画面"; el.multiBtn.classList.remove("on"); }
+    S.playing = false; S.wantPlay = false; S.gapPos = null; S.pending = null;
+    S.idx = -1;
+    drawTimeline();
+    updateZoomUi();
+    if (S.segs.length) {
+      if (indexAt(endT) >= 0) { S.gapPos = null; S.tlPos = endT; seekTo(endT, false); }
+      else positionEmpty(endT);
+    } else {
+      resetPlayer();
+    }
+    updatePlayBtn();
   }
 
-  async function multiReloadDay() {
-    if (!S.multi.open || !S.date) return;
-    const date = S.date;
+  async function multiReloadDay(keep = true) {
+    if (!multiActive()) return;
+    if (!S.date) { multiClose(); return; }
     let data;
-    try { data = await api(`/api/day?date=${date}`); } catch (_) { return; }
-    const allSegs = data.segments || [];
-    const { cams, groups } = multiBuildGroups(allSegs);
-    if (!cams.length) {
+    try { data = await api(`/api/day?date=${encodeURIComponent(S.date)}`); }
+    catch (e) { toast(`刷新多画面失败：${e.message}`, 3500); return; }
+    if (!multiActive()) return;
+    const built = multiBuildDay(data.segments || []);
+    if (built.cams.length < 2) {
       multiClose();
-      toast("该日期已没有可播放的录像", 3500);
+      toast("当前日期有录像的摄像头不足两个，已退出多画面", 2800);
       return;
     }
     const m = S.multi;
-    const specs = m.tiles.map((t) => ({ cam: t.cam, quality: t.quality, size: t.size }));
-    m.cams = cams;
-    m.groups = groups;
-    m.time = Math.max(0, Math.min(DAY - 1, m.time));
-    m.playing = false;
-    m.started = false;
+    const specs = m.tiles.map((t) => ({
+      cam: t.cam, quality: t.quality, size: t.size,
+      indep: keep ? t.indep : false, time: keep ? t.time : 0,
+    }));
+    const prevPlaying = m.playing;
+    m.cams = built.cams; m.groups = built.groups; m.allSegs = built.allSegs;
     multiDisposeAll();
-    for (const sp of specs) {
-      multiAddTile(cams.includes(sp.cam) ? sp.cam : cams[0], sp.quality, sp.size, false);
+    m.nextTileId = 1;
+    if (!keep) {
+      m.time = built.allSegs[0]?.s || 0;
+      m.playing = false; m.started = false;
+    } else {
+      m.time = clamp(m.time, 0, DAY - 1);
+      m.playing = prevPlaying;
     }
-    multiUpdateToolbar();
-    multiUpdateAddBtn();
+    const chosen = specs.length ? specs
+      : built.cams.slice(0, Math.min(4, MULTI_MAX)).map((c) => ({ cam: c, quality: "360", size: "normal", indep: false }));
+    for (const sp of chosen) {
+      const cam = built.cams.includes(sp.cam) ? sp.cam : built.cams[0];
+      const tile = multiAddTile(cam, sp.quality, sp.size, false, false);
+      if (!tile) continue;
+      if (keep && sp.indep) {
+        tile.indep = true;
+        tile.time = clamp(sp.time, 0, DAY - 1);
+        tile.playing = false; tile.started = true;
+        multiUpdateTileIndep(tile);
+        multiTileSync(tile, tile.time, false, true);
+      } else {
+        tile.indep = false;
+        tile.time = m.time; tile.playing = m.playing; tile.started = m.started;
+        multiUpdateTileIndep(tile);
+        multiTileSync(tile, m.time, m.started && m.playing, true);
+      }
+      multiUpdateTileUI(tile);
+    }
+    drawTimeline();
+    updateZoomUi();
+    updatePlayBtn();
+    multiUpdateStageBar();
+    multiUpdateBottomClock();
   }
 
   function bindMulti() {
     if (!el.multiBtn) return;
-    el.multiBtn.onclick = multiOpen;
-    el.multiClose.onclick = multiClose;
-    el.multiModal.addEventListener("click", (e) => {
-      if (e.target === el.multiModal) multiClose();
-    });
-    el.multiPlay.onclick = multiTogglePlay;
-    el.multiSeek.addEventListener("input", () => {
-      if (!S.multi.sync) return;
-      S.multi.time = Number(el.multiSeek.value) || 0;
-      el.multiClock.textContent = hms(S.multi.time);
-    });
-    el.multiSeek.addEventListener("change", () => {
-      if (!S.multi.sync) return;
-      multiSeekMaster(Number(el.multiSeek.value) || 0, true);
-    });
-    el.multiMode.addEventListener("change", () => {
+    el.multiBtn.onclick = () => { if (multiActive()) multiClose(); else multiOpen(); };
+    if (el.multiClose) el.multiClose.onclick = multiClose;
+    if (el.multiAdd) el.multiAdd.onclick = () => {
       const m = S.multi;
-      const wantSync = el.multiMode.value === "sync";
-      if (wantSync === m.sync) return;
-      m.playing = false;
-      m.sync = wantSync;
-      for (const tile of m.tiles) {
-        tile.playing = false;
-        tile.started = false;
-        tile.time = m.time;
-        multiClearStream(tile);
-        tile.posterKey = null;
-        tile.el.poster.classList.remove("show");
-        multiSetOverlay(tile, wantSync ? "点击 ▶ 开始" : "点该画面 ▶ 播放");
-        tile.overlayText = wantSync ? "点击 ▶ 开始" : "点该画面 ▶ 播放";
-        multiSetOverlay(tile, tile.overlayText);
-        multiSetStatus(tile, "等待播放");
-      }
-      m.started = false;
-      m.lastTick = performance.now();
-      multiUpdateToolbar();
-    });
-    el.multiRate.addEventListener("change", () => {
-      S.multi.rate = Number(el.multiRate.value) || 1;
-      for (const tile of S.multi.tiles) {
-        if (tile.video) tile.video.playbackRate = S.multi.rate;
-      }
-    });
-    el.multiAdd.onclick = () => {
-      const m = S.multi;
+      if (!m.open) return;
       const used = new Set(m.tiles.map((t) => t.cam));
-      const unused = m.cams.find((c) => !used.has(c));
-      if (!unused) return toast("所有摄像头都已在画面中");
-      multiAddTile(unused, "360", "normal", true);
-      multiUpdateToolbar();
+      const cam = m.cams.find((c) => !used.has(c));
+      if (!cam) return toast(m.tiles.length >= MULTI_MAX ? "最多同时显示 8 个画面" : "所有摄像头都已在画面中");
+      multiAddTile(cam, "360", "normal", true, true);
+    };
+    if (el.multiFollowAll) el.multiFollowAll.onclick = () => {
+      const m = S.multi;
+      if (!m.open) return;
+      let any = false;
+      for (const tile of [...m.tiles]) {
+        if (tile.indep) { multiFollowTile(tile); any = true; }
+      }
+      if (any) toast("全部画面已重新跟随底部时间轴", 1600);
     };
   }
 

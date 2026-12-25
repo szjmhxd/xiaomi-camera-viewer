@@ -134,7 +134,7 @@
       </div>
     </header>
 
-    <section class="stage">
+    <section class="stage" id="stage">
       <div class="player" id="player">
         <video id="video" playsinline preload="auto" muted></video>
         <img class="player-cover hide" id="playerCover" alt="" draggable="false">
@@ -148,6 +148,22 @@
 
         <div class="player-badge" id="playerBadge"></div>
         <div class="player-osd" id="osd"></div>
+      </div>
+
+      <div class="multi-stage" id="multiStage" hidden>
+        <div class="multi-bar">
+          <div class="multi-bar-txt">
+            <b>多画面</b>
+            <span class="multi-sub" id="multiSub"></span>
+          </div>
+          <div class="multi-bar-actions">
+            <button class="pill" id="multiAdd" type="button" title="再添加一个摄像头画面">＋ 添加画面</button>
+            <button class="pill" id="multiFollowAll" type="button" title="让所有画面重新跟随底部时间轴">全部跟随底部</button>
+            <button class="pill" id="multiClose" type="button">退出多画面</button>
+          </div>
+        </div>
+        <div class="multi-grid" id="multiGrid" aria-label="多摄像头画面"></div>
+        <div class="multi-msg" id="multiMsg" role="status" aria-live="polite" hidden></div>
       </div>
     </section>
 
@@ -506,41 +522,6 @@
       <button class="pill" id="camSwitchSetup" type="button">设置绑定目录</button>
       <button class="pill on" id="camSwitchDone" type="button">完成</button>
     </footer>
-  </div>
-</div>
-
-<!-- 多画面回放 -->
-<div class="modal-mask" id="multiModal" hidden>
-  <div class="modal multi-modal" role="dialog" aria-modal="true" aria-labelledby="multiTitle">
-    <header class="multi-head">
-      <div class="multi-head-txt">
-        <h3 id="multiTitle">多画面回放</h3>
-        <p class="multi-sub" id="multiSub">同步时间轴 · 每路可单独选择清晰度和窗口大小</p>
-      </div>
-      <button class="icon-btn" id="multiClose" type="button" title="关闭" aria-label="关闭多画面回放">✕</button>
-    </header>
-    <div class="multi-toolbar">
-      <div class="multi-transport">
-        <button class="play-btn mini" id="multiPlay" type="button" title="播放/暂停全部画面" aria-label="播放或暂停全部画面">▶</button>
-        <span class="multi-clock" id="multiClock">--:--:--</span>
-      </div>
-      <input class="multi-seek" id="multiSeek" type="range" min="0" max="86399" step="1" value="0" aria-label="主时间轴">
-      <label class="multi-field"><span>播放模式</span>
-        <select id="multiMode">
-          <option value="sync">同步回放</option>
-          <option value="indep">各自独立播放</option>
-        </select>
-      </label>
-      <label class="multi-field"><span>倍速</span>
-        <select id="multiRate">
-          <option value="0.5">0.5×</option><option value="1" selected>1×</option>
-          <option value="2">2×</option><option value="4">4×</option>
-        </select>
-      </label>
-      <button class="pill on" id="multiAdd" type="button">＋ 添加画面</button>
-    </div>
-    <div class="multi-grid" id="multiGrid"></div>
-    <p class="multi-tip" id="multiTip">同步模式下所有画面跟随主时间轴；某个摄像头缺录像时显示占位，之后有录像会自动加入。每路可单独选择清晰度（流畅/标准/高清）和窗口大小（标准/放大）；多路同时高清转码会增加 NAS 负载，建议只把需要细看的画面设为高清。</p>
   </div>
 </div>
 

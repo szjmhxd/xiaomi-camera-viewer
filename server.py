@@ -1864,13 +1864,16 @@ class App:
         save_config(self.cache_dir, cfg)
 
     def link_root(self, path, camera: str = "", wait: bool = False, archive: bool = False) -> dict:
-        if not self.root:
-            raise RuntimeError("请先选择录像目录")
         target = Path(os.path.normpath(os.path.expanduser(str(path or "").strip())))
         if not target.is_dir():
             raise NotADirectoryError(str(target))
         if not path_allowed(target, self.cache_dir):
             raise PermissionError("关联目录不在授权目录内")
+        if not self.root:
+            # 配置重置或首次使用时还没有主目录：把所选文件夹作为录像目录，而不是拒绝
+            self.logs.info(f"设置录像目录: {target}")
+            self.set_root(str(target), wait=wait)
+            return self.status()
         key = _norm_real(target)
         if key == _norm_real(self.root):
             raise ValueError("不能把当前主录像目录重复添加为活动目录")

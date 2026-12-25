@@ -318,6 +318,34 @@ class SettingsAndLogsTest(unittest.TestCase):
         self.assertEqual(self.mt.config["migrate"]["dest"], "")
         self.assertEqual(self.mt.config_for("客厅")["compress"]["encoder"], "auto")
 
+    def test_link_root_after_reset_sets_first_root_then_links_more(self):
+        code, _, res = self._json_req("POST", "/api/config/reset", {"confirm": True})
+        self.assertEqual(code, 200)
+        self.assertIsNone(res["status"]["root"])
+        # 重置后直接「添加活动目录」：第一个目录应成为主录像目录并可正常扫描
+        code, _, res = self._json_req("POST", "/api/roots/link", {"path": str(self.root)})
+        self.assertEqual(code, 200, res)
+        self.assertTrue(res["ok"])
+        self.assertEqual(os.path.normcase(res["status"]["root"]),
+                         os.path.normcase(str(self.root)))
+        st = self._wait_scan()
+        self.assertEqual(os.path.normcase(st["root"]), os.path.normcase(str(self.root)))
+        self.assertEqual(st["stats"]["files"], 2)
+        self.assertEqual(server.load_config(self.cache).get("root"), str(self.root))
+        # 已有主目录后再添加目录，作为活动目录合并扫描
+        code, _, res = self._json_req("POST", "/api/roots/link", {"path": str(self.linked)})
+        self.assertEqual(code, 200, res)
+        self.assertEqual(len(res["status"]["linked_roots"]), 1)
+        st = self._wait_scan()
+        self.assertEqual(st["stats"]["files"], 3)
+        # 重置后未授权路径仍被拒绝，不会把错误目录设为主目录
+        code, _, res = self._json_req("POST", "/api/config/reset", {"confirm": True})
+        self.assertEqual(code, 200)
+        with tempfile.TemporaryDirectory() as outside:
+            code, _, err = self._json_req("POST", "/api/roots/link", {"path": outside})
+            self.assertEqual(code, 403)
+            self.assertIsNone(self.app.root)
+
     def test_import_clears_root_when_import_has_no_valid_root(self):
         payload = {
             "app": "cam-viewer", "type": "config", "configVersion": 1,

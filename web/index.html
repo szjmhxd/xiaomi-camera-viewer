@@ -55,6 +55,7 @@
     </div>
 
     <div class="side-foot">
+      <button class="ghost-btn only-mobile" id="btnCamerasSide" type="button">目录与摄像头</button>
       <button class="ghost-btn only-mobile" id="btnMaintenanceSide" type="button">录像维护</button>
       <button class="ghost-btn" id="btnFolder2">更换文件夹</button>
       <button class="ghost-btn" id="btnRefresh">重新扫描</button>
@@ -102,6 +103,14 @@
             <p class="enc-note">选择会立即保存，新播放的片段和导出视频使用该方式；硬件模式会同时启用硬件解码，失败时自动回退到软件解码或 CPU。</p>
           </div>
         </div>
+        <button class="icon-btn" id="btnCameras" type="button" title="目录与摄像头设置" aria-label="目录与摄像头设置">
+          <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor"
+               stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <rect x="3" y="6" width="18" height="14" rx="2.5"/>
+            <circle cx="12" cy="13" r="3.2"/>
+            <path d="M8 6l1.4-2h5.2L16 6"/>
+          </svg>
+        </button>
         <button class="icon-btn" id="btnMaintenance" type="button" title="录像维护（压缩 / 清理 / 迁移）" aria-label="录像维护">
           <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor"
                stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -226,6 +235,12 @@
     <div class="fs-pathbar">
       <button class="icon-btn" id="fsUp" title="上一级" aria-label="上一级">↑</button>
       <input id="fsPath" readonly spellcheck="false" aria-label="当前路径">
+      <button class="ghost-btn fs-newdir" id="fsMkdirBtn" type="button" hidden>新建文件夹</button>
+    </div>
+    <div class="fs-mkdir" id="fsMkdir" hidden>
+      <input id="fsMkdirName" type="text" maxlength="80" placeholder="新文件夹名称" autocomplete="off" spellcheck="false" aria-label="新文件夹名称">
+      <button class="pill on" id="fsMkdirOk" type="button">创建</button>
+      <button class="pill" id="fsMkdirCancel" type="button">取消</button>
     </div>
 
     <div class="fs-list" id="fsList"></div>
@@ -333,19 +348,32 @@
             <label class="switch"><input type="checkbox" id="mtCleanupEnabled" role="switch" aria-label="每日定时清理"><span class="switch-track" aria-hidden="true"></span></label>
           </div>
         </div>
-        <div class="mt-fields">
-          <label class="mt-field"><span>执行时间</span><input type="time" id="mtCleanupTime"></label>
-          <label class="mt-field"><span>清理方式</span>
-            <select id="mtCleanupMode">
-              <option value="recycle">移入回收目录（可恢复）</option>
-              <option value="delete">彻底删除（立即释放空间）</option>
-            </select>
-          </label>
-          <label class="mt-field"><span>保留录像（天）</span><input type="number" id="mtCleanupKeep" min="1" max="3650" step="1" inputmode="numeric"></label>
-          <label class="mt-field"><span>录像库上限（GB，0 不限）</span><input type="number" id="mtCleanupMaxGb" min="0" max="1000000" step="1" inputmode="numeric"></label>
-          <label class="mt-field"><span>回收目录保留（天）</span><input type="number" id="mtCleanupTrashDays" min="1" max="365" step="1" inputmode="numeric"></label>
+        <div class="mt-clean-grid">
+          <div class="mt-clean-row">
+            <label class="mt-field"><span>执行时间</span><input type="time" id="mtCleanupTime"></label>
+            <label class="mt-field"><span>清理方式</span>
+              <select id="mtCleanupMode">
+                <option value="recycle">移入回收目录（可恢复）</option>
+                <option value="delete">彻底删除（立即释放空间）</option>
+              </select>
+            </label>
+          </div>
+          <div class="mt-rule-block">
+            <div class="mt-clean-row">
+              <label class="mt-field"><span>保留录像（天）</span><input type="number" id="mtCleanupKeep" min="1" max="3650" step="1" inputmode="numeric"></label>
+              <label class="mt-field"><span>录像库大小上限（GB，0 不限）</span><input type="number" id="mtCleanupMaxGb" min="0" max="1000000" step="1" inputmode="numeric"></label>
+            </div>
+            <p class="mt-rule-note">满足任意一条就执行：录像早于保留天数，或录像库总大小超过上限。</p>
+          </div>
+          <div class="mt-rule-block" id="mtCleanupTrashRules">
+            <div class="mt-clean-row">
+              <label class="mt-field"><span>回收站保留（天）</span><input type="number" id="mtCleanupTrashDays" min="1" max="365" step="1" inputmode="numeric"></label>
+              <label class="mt-field"><span>回收站大小上限（GB，0 不限）</span><input type="number" id="mtCleanupTrashMaxGb" min="0" max="1000000" step="1" inputmode="numeric"></label>
+            </div>
+            <p class="mt-rule-note">回收站也满足任意一条就彻底清除：超过回收站保留天数，或回收站总大小超过上限（按最旧批次优先）。</p>
+          </div>
         </div>
-        <p class="mt-tip" id="mtCleanupTip">移入回收目录不会立即释放空间，超过回收保留期后才会彻底删除。</p>
+        <p class="mt-tip" id="mtCleanupTip">移入回收目录不会立即释放空间；回收站超过保留天数或大小上限后才会彻底清除，清理前可在下方回收站按批次恢复。</p>
         <div class="mt-actions">
           <button class="pill" id="mtCleanupPreview" type="button">预览待清理清单</button>
           <button class="pill danger-pill" id="mtCleanupRun" type="button" disabled>移入回收目录</button>
@@ -379,11 +407,10 @@
           <button class="pill on" id="mtMigrateRun" type="button" disabled>开始迁移</button>
         </div>
         <div class="mt-plan" id="mtMigratePlan"></div>
-        <div class="mt-sec-head"><span>关联录像目录</span><span class="mt-sec-note">同名顶层文件夹或手动指定摄像头后会合并到同一时间轴</span></div>
-        <div class="mt-tip">不是系统级目录绑定：应用会同时扫描这里列出的文件夹，并把同一摄像头的录像合并显示。</div>
-        <div class="mt-list" id="mtRootsList"></div>
+        <div class="mt-sec-head"><span>关联目录与摄像头归属</span><span class="mt-sec-note">在独立设置界面中确认</span></div>
+        <div class="mt-tip">关联目录、把多个文件夹归为同一个摄像头等设置已移到单独的「目录与摄像头」界面：扫描后可以逐个确认每个文件夹归哪个摄像头。</div>
         <div class="mt-actions">
-          <button class="pill" id="mtRootAdd" type="button">关联另一个目录</button>
+          <button class="pill" id="mtOpenCameras" type="button">打开目录与摄像头设置</button>
         </div>
         <div class="mt-sec-head"><span>迁移记录</span><span class="mt-sec-note">已完成的迁移可回滚</span></div>
         <div class="mt-list" id="mtMigrateList"></div>
@@ -394,6 +421,45 @@
         <div class="mt-list" id="mtHistory"></div>
       </section>
     </div>
+  </div>
+</div>
+
+<!-- 目录与摄像头设置 -->
+<div class="modal-mask" id="camModal" hidden>
+  <div class="modal cam-modal" role="dialog" aria-modal="true" aria-labelledby="camTitle">
+    <header class="cam-head">
+      <div class="cam-head-txt">
+        <h3 id="camTitle">目录与摄像头</h3>
+        <p class="cam-lead">扫描已授权的录像目录后，逐个确认每个文件夹归到哪个摄像头。填入相同名称的文件夹会合并成同一个摄像头，共用一条时间轴、多画面和迁移归档。</p>
+      </div>
+      <button class="icon-btn" id="camClose" type="button" title="关闭" aria-label="关闭目录与摄像头设置">✕</button>
+    </header>
+    <div class="cam-msg" id="camMsg" role="status" aria-live="polite" hidden></div>
+    <div class="cam-body" id="camBody">
+      <section class="cam-sec">
+        <div class="cam-sec-head"><span>录像目录</span><span class="cam-sec-note">只接受飞牛授权且可写的目录</span></div>
+        <div class="cam-roots" id="camRoots"></div>
+        <div class="cam-actions">
+          <button class="pill" id="camAddRoot" type="button">关联另一个目录</button>
+          <button class="pill" id="camRescan" type="button">重新扫描</button>
+        </div>
+      </section>
+      <section class="cam-sec">
+        <div class="cam-sec-head"><span>摄像头文件夹</span><span class="cam-sec-note" id="camSummary">—</span></div>
+        <p class="cam-tip">输入或选择摄像头名称确认归属；例如把「关联测试」和「摄像01」都填成「摄像01」，它们就属于同一个摄像头。留空表示按文件夹名自动识别。</p>
+        <datalist id="camNames"></datalist>
+        <div class="cam-folders" id="camFolders"></div>
+      </section>
+      <section class="cam-sec" id="camPreviewSec">
+        <div class="cam-sec-head"><span>合并预览</span><span class="cam-sec-note">确认无误后点右下角「保存绑定」</span></div>
+        <div class="cam-preview" id="camPreview"></div>
+      </section>
+    </div>
+    <footer class="cam-foot">
+      <span class="cam-hint" id="camHint">修改后需保存并重新扫描才会生效</span>
+      <button class="pill" id="camCancel" type="button">取消</button>
+      <button class="pill on" id="camSave" type="button" disabled>保存绑定</button>
+    </footer>
   </div>
 </div>
 

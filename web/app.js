@@ -2680,7 +2680,7 @@
       const nameTpl = (el.mtMigrateNameTpl && el.mtMigrateNameTpl.value.trim()) || "{date_us}_{time}";
       const ok = await confirmMt({
         title: `开启摄像头「${mtCam() || "全部"}」的每日定时迁移？`,
-        message: `开启后每天 ${el.mtMigrateTime.value || "04:00"} 只迁移摄像头「${mtCam() || "全部"}」在活动目录里的旧录像到：\n${dest}\n目录模板：${dirTpl}\n文件名模板：${nameTpl}.mp4\n文件合并：${mergeTxt}\n逐个复制并校验 SHA-256 后才删除源文件；完成后原目录继续作为活动目录，目标目录关联进来合并显示；失败自动回滚。不影响其他摄像头。`,
+        message: `开启后每天 ${el.mtMigrateTime.value || "04:00"} 只迁移摄像头「${mtCam() || "全部"}」在活动目录里的旧录像到：\n${dest}\n目录模板：${dirTpl}\n文件名模板：${nameTpl}.mp4\n文件合并：${mergeTxt}\n逐个复制并校验 SHA-256 后才删除源文件；完成后原目录继续作为活动目录，新目录会自动关联为归档目录并自动合并到当前摄像头，无需手动绑定；失败自动回滚。不影响其他摄像头。`,
         okLabel: "开启",
       });
       if (!ok) {
@@ -2898,7 +2898,7 @@
         title: `开始迁移摄像头「${s.camera || mtCam() || "全部"}」的录像？`,
         message: `将把 ${s.files} 个片段（共 ${humanSize(s.bytes || 0)}）归档到：\n${s.dest || ""}\n归档规则：${s.dir_template || "{camera}/{date_us}"}/${s.name_template || "{date_us}_{time}"}.mp4\n文件合并：${mergeTxt}。\n${s.merge === "hourly"
           ? "合并期间会核对源文件未被改写，合并后校验可播放并核对源文件未变化才替换；失败或取消会自动回滚到原目录。"
-          : "逐个复制并校验 SHA-256 后才删除源文件；失败或取消会自动回滚。"}\n完成后原目录继续作为活动目录，新目录关联进来合并显示。`,
+          : "逐个复制并校验 SHA-256 后才删除源文件；失败或取消会自动回滚。"}\n完成后原目录继续作为活动目录，新目录会自动关联为归档目录并自动合并到当前摄像头，无需手动绑定。`,
         okLabel: "开始迁移",
       });
       if (!ok) return;
@@ -3121,7 +3121,7 @@
       if (s.mode === "delete") return `彻底删除 ${s.deleted || 0} 个，释放 ${humanSize(s.freed || s.bytes || 0)}`;
       return `移入回收目录 ${s.moved != null ? s.moved : (s.files || 0)} 个，彻底清除过期 ${((s.purged || {}).files) || 0} 个`;
     }
-    if (h.task === "migrate") return `已归档 ${s.files || 0} 个片段到 ${s.dest || "新目录"}${s.merge === "hourly" ? `（按小时合并为 ${s.outputs || 0} 个文件）` : ""}（原目录保持活动）`;
+    if (h.task === "migrate") return `已归档 ${s.files || 0} 个片段到 ${s.dest || "新目录"}${s.merge === "hourly" ? `（按小时合并为 ${s.outputs || 0} 个文件）` : ""}（原目录保持活动，新目录已自动合并到当前摄像头）`;
     if (h.task === "restore") return `已恢复 ${s.files || 0} 个`;
     if (h.task === "rollback_migration") return `已回滚 ${s.files || 0} 个并解除归档目录关联`;
     return `${h.files || 0} 个`;

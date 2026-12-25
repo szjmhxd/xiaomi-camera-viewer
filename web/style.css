@@ -36,6 +36,8 @@
   --ok:             #0f6b29;
   --warn:           #a35200;
   --danger:         #d70015;
+  /* 浅色强调色底上的小字徽标：在 accent-dim 上对比度 5.31:1 */
+  --scope-ink:      #0057b8;
 
   /* 播放器与时间轴 */
   --stage:          #000000;
@@ -94,6 +96,7 @@
     --ok:             #30d158;
     --warn:           #ff9f0a;
     --danger:         #ff453a;
+    --scope-ink:      var(--accent-2);
 
     --track:          #1c1c1e;
     --track-line:     rgba(255, 255, 255, .09);
@@ -2053,6 +2056,113 @@ svg { display: block; }
 .cam-foot .pill.on { background: var(--accent-fill); color: #fff; }
 .cam-foot .pill.on:hover { background: var(--accent-fill); filter: brightness(1.07); color: #fff; }
 .cam-foot .pill.on:disabled { opacity: .45; filter: none; }
+
+/* ============================ 1.12 维护按摄像头 / 模板 / 切换摄像头 ================== */
+.mt-cam-bar {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 8px 10px;
+  margin: 10px 22px 0;
+  padding: 10px 12px;
+  flex: 0 0 auto;
+  border: 0.5px solid var(--line-soft);
+  border-radius: 12px;
+  background: var(--inset);
+}
+.mt-cam-bar[hidden] { display: none; }
+.mt-cam-bar label { font-size: 12px; font-weight: 600; color: var(--txt); }
+.mt-cam-bar select {
+  height: 34px; max-width: 220px;
+  padding: 0 10px;
+  border-radius: 9px;
+  border: 0.5px solid var(--line-soft);
+  background: var(--panel-solid);
+  color: var(--txt);
+  font-family: var(--font);
+  font-size: 13px;
+  outline: none;
+  transition: border-color .14s, box-shadow .14s;
+}
+.mt-cam-bar select:focus {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-dim);
+}
+.mt-cam-bar select:disabled { opacity: .55; }
+.mt-cam-note {
+  flex: 1 1 240px; min-width: 0;
+  font-size: 12px; line-height: 1.5;
+  color: var(--txt-mute);
+}
+.mt-scope {
+  display: inline-block;
+  margin-left: 6px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: var(--accent-dim);
+  color: var(--scope-ink);
+  font-size: 11px; font-weight: 500; line-height: 1.5;
+  vertical-align: middle;
+  white-space: nowrap;
+}
+.mt-fields-migrate { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.mt-modal .mt-field-wide { grid-column: 1 / -1; }
+.mt-modal .mt-field-wide input { font-family: var(--mono); font-size: 12.5px; }
+.mt-tpl-help {
+  padding: 9px 11px;
+  border-radius: 10px;
+  background: var(--inset);
+  border: 0.5px solid var(--line-soft);
+  color: var(--txt-dim);
+}
+.mt-plan-est { background: var(--accent-dim); border-color: var(--accent-line); color: var(--txt); }
+#btnMulti[hidden] { display: none; }
+
+#camSwitchModal { z-index: 109; }
+.cam-switch-modal {
+  width: min(460px, calc(100vw - 32px));
+  max-height: min(86vh, 640px);
+  padding: 0;
+  display: flex; flex-direction: column;
+  overflow: hidden;
+}
+.cam-switch-list {
+  flex: 1 1 auto; min-height: 0;
+  overflow-y: auto;
+  padding: 2px 16px 14px;
+  display: flex; flex-direction: column; gap: 8px;
+}
+.cam-switch-item {
+  display: flex; align-items: center; gap: 12px;
+  width: 100%; min-height: 58px;
+  padding: 10px 12px;
+  border-radius: 14px;
+  border: 0.5px solid var(--line-soft);
+  background: var(--inset);
+  color: var(--txt);
+  font-family: var(--font);
+  text-align: left;
+  cursor: pointer;
+  transition: background .14s, border-color .14s;
+}
+.cam-switch-item:hover { background: var(--fill-1); }
+.cam-switch-item.on { border-color: var(--accent-line); background: var(--accent-dim); }
+.cam-switch-item:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.cam-switch-ico {
+  flex: 0 0 auto; width: 22px;
+  text-align: center;
+  font-size: 14px;
+  color: var(--accent-2);
+}
+.cam-switch-main { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; gap: 3px; }
+.cam-switch-name { font-size: 14px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cam-switch-meta { font-size: 12px; color: var(--txt-mute); font-variant-numeric: tabular-nums; }
+.cam-switch-empty { padding: 18px 4px; text-align: center; font-size: 12.5px; line-height: 1.6; color: var(--txt-mute); }
+
+@media (max-width: 640px) {
+  .mt-cam-bar { margin: 10px 16px 0; padding: 10px 12px; }
+  .mt-cam-bar select { height: 44px; max-width: 100%; flex: 1 1 150px; font-size: 16px; }
+  .mt-fields-migrate { grid-template-columns: 1fr; }
+  .cam-switch-modal { width: min(460px, calc(100vw - 24px)); max-height: 88vh; }
+  .cam-switch-item { min-height: 60px; }
+}
 
 @media (max-width: 900px) {
   #btnMaintenance, #btnCameras { display: none; }

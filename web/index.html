@@ -57,7 +57,7 @@
     <div class="side-foot">
       <button class="ghost-btn only-mobile" id="btnCamerasSide" type="button">目录与摄像头</button>
       <button class="ghost-btn only-mobile" id="btnMaintenanceSide" type="button">录像维护</button>
-      <button class="ghost-btn" id="btnFolder2">更换文件夹</button>
+      <button class="ghost-btn" id="btnFolder2">设置绑定目录</button>
       <button class="ghost-btn" id="btnRefresh">重新扫描</button>
     </div>
   </aside>
@@ -71,12 +71,12 @@
         <span id="dayMeta"></span>
       </div>
       <div class="top-right">
-        <button class="folder-btn" id="btnFolder" title="更换录像文件夹">
+        <button class="folder-btn" id="btnFolder" title="摄像头与绑定目录">
           <svg class="f-ico" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor"
                stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7Z"/>
           </svg>
-          <span class="f-name" id="folderName">选择文件夹</span>
+          <span class="f-name" id="folderName">选择摄像头</span>
         </button>
         <label class="jump">
           <span>跳转</span>
@@ -271,11 +271,17 @@
     <header class="mt-head">
       <div class="mt-head-txt">
         <h3 id="mtTitle">录像维护</h3>
-        <p class="mt-lead">所有操作默认关闭。涉及原始录像的操作会先列出清单，确认后才执行。</p>
+        <p class="mt-lead">所有操作默认关闭。压缩、清理、迁移按摄像头分别设置、分别执行；涉及原始录像的操作会先列出清单，确认后才执行。</p>
         <p class="mt-clock" id="mtServerTime">执行时间跟随 NAS 本地时间</p>
       </div>
       <button class="icon-btn" id="mtClose" type="button" title="关闭" aria-label="关闭录像维护">✕</button>
     </header>
+
+    <div class="mt-cam-bar" id="mtCamBar" hidden>
+      <label for="mtCameraSelect">当前摄像头</label>
+      <select id="mtCameraSelect" aria-label="选择要设置的摄像头"></select>
+      <span class="mt-cam-note" id="mtCamNote">每个摄像头的定时开关、时间和规则互不影响</span>
+    </div>
 
     <div class="mt-tabs" role="tablist" aria-label="录像维护任务">
       <button class="mt-tab on" id="mtTabCompress" type="button" role="tab" aria-selected="true"
@@ -307,8 +313,8 @@
       <section class="mt-panel" id="mtPanelCompress" role="tabpanel" aria-labelledby="mtTabCompress">
         <div class="mt-row">
           <div class="mt-row-main">
-            <div class="mt-row-title">每日定时压缩</div>
-            <p class="mt-row-desc">低峰时段用 CPU 重新编码为 H.264，保留原文件名与时间戳。先写临时文件并校验完整，压不小就保持原样。</p>
+            <div class="mt-row-title">定时压缩 <span class="mt-scope" id="mtCompressScope">当前摄像头</span></div>
+            <p class="mt-row-desc">低峰时段把当前摄像头未压缩的旧录像转码为 H.264，保留原文件名与时间戳。可选 CPU 或硬件编码器，先写临时文件并校验完整，压不小就保持原样。开启前建议先预览，可看到未压缩视频信息、预计节省容量与压缩率。</p>
           </div>
           <div class="mt-row-ctl">
             <span class="mt-state" id="mtCompressState">已关闭</span>
@@ -328,6 +334,12 @@
               <option value="28">均衡（CRF 28）</option><option value="30">更小（CRF 30）</option>
             </select>
           </label>
+          <label class="mt-field"><span>压缩编码器</span>
+            <select id="mtCompressEncoder">
+              <option value="auto">自动（优先硬件）</option>
+              <option value="cpu">CPU（libx264）</option>
+            </select>
+          </label>
         </div>
         <p class="mt-tip" id="mtCompressMeta">已压缩记录：—</p>
         <div class="mt-actions">
@@ -340,8 +352,8 @@
       <section class="mt-panel" id="mtPanelCleanup" role="tabpanel" aria-labelledby="mtTabCleanup" hidden>
         <div class="mt-row">
           <div class="mt-row-main">
-            <div class="mt-row-title">每日定时清理</div>
-            <p class="mt-row-desc">按“早于保留天数”或“录像库总大小超过上限”两条规则清理，最旧优先。可选择移入回收目录（可恢复）或直接彻底删除（不可恢复，立即释放空间）。</p>
+            <div class="mt-row-title">定时清理 <span class="mt-scope">当前摄像头</span></div>
+            <p class="mt-row-desc">只清理当前摄像头的录像：按“早于保留天数”或“当前摄像头录像库总大小超过上限”两条规则清理（容量上限只统计这个摄像头的录像），最旧优先。可选择移入回收目录（可恢复）或直接彻底删除（不可恢复，立即释放空间）。</p>
           </div>
           <div class="mt-row-ctl">
             <span class="mt-state" id="mtCleanupState">已关闭</span>
@@ -361,9 +373,9 @@
           <div class="mt-rule-block">
             <div class="mt-clean-row">
               <label class="mt-field"><span>保留录像（天）</span><input type="number" id="mtCleanupKeep" min="1" max="3650" step="1" inputmode="numeric"></label>
-              <label class="mt-field"><span>录像库大小上限（GB，0 不限）</span><input type="number" id="mtCleanupMaxGb" min="0" max="1000000" step="1" inputmode="numeric"></label>
+              <label class="mt-field"><span>当前摄像头录像库上限（GB，0 不限）</span><input type="number" id="mtCleanupMaxGb" min="0" max="1000000" step="1" inputmode="numeric"></label>
             </div>
-            <p class="mt-rule-note">满足任意一条就执行：录像早于保留天数，或录像库总大小超过上限。</p>
+            <p class="mt-rule-note">满足任意一条就执行：录像早于保留天数，或当前摄像头录像库总大小超过上限。</p>
           </div>
           <div class="mt-rule-block" id="mtCleanupTrashRules">
             <div class="mt-clean-row">
@@ -379,15 +391,15 @@
           <button class="pill danger-pill" id="mtCleanupRun" type="button" disabled>移入回收目录</button>
         </div>
         <div class="mt-plan" id="mtCleanupPlan"></div>
-        <div class="mt-sec-head"><span>回收站</span><span class="mt-sec-note" id="mtTrashMeta"></span></div>
+        <div class="mt-sec-head"><span>当前摄像头回收站</span><span class="mt-sec-note" id="mtTrashMeta"></span></div>
         <div class="mt-list" id="mtTrashList"></div>
       </section>
 
       <section class="mt-panel" id="mtPanelMigrate" role="tabpanel" aria-labelledby="mtTabMigrate" hidden>
         <div class="mt-row">
           <div class="mt-row-main">
-            <div class="mt-row-title">整理到新目录</div>
-            <p class="mt-row-desc">把当前录像按“摄像头 / 日期 / 原文件名”归档到新目录。逐个复制并校验 SHA-256 后才删除源文件；失败或取消会自动回滚。完成后原目录仍是活动目录，新目录会作为归档目录关联进来，摄像头继续往原目录写的新录像也会合并显示。</p>
+            <div class="mt-row-title">整理到新目录 <span class="mt-scope">当前摄像头</span></div>
+            <p class="mt-row-desc">把当前摄像头在活动目录里的录像归档到新目录。目录与文件名规则可自定义，默认每天一个文件夹、文件名按日期时间命名，并可选择按小时合并成一个文件。普通迁移逐个复制并校验 SHA-256 后才删除源文件；合并迁移会核对源文件在合并期间未被改写、校验合并结果可播放后才替换。失败或取消会自动回滚。完成后原目录仍是活动目录，新目录作为归档目录关联进来，摄像头继续写入的新录像也会合并显示。</p>
           </div>
           <div class="mt-row-ctl">
             <span class="mt-state" id="mtMigrateState">已关闭</span>
@@ -396,12 +408,27 @@
         </div>
         <div class="mt-fields mt-fields-migrate">
           <label class="mt-field"><span>执行时间</span><input type="time" id="mtMigrateTime"></label>
+          <label class="mt-field"><span>文件合并</span>
+            <select id="mtMigrateMerge">
+              <option value="none">不合并（每个片段一个文件）</option>
+              <option value="hourly">按小时合并成一个文件</option>
+            </select>
+          </label>
+        </div>
+        <div class="mt-fields mt-fields-migrate mt-template-fields">
+          <label class="mt-field mt-field-wide"><span>目录模板（相对目标目录）</span>
+            <input id="mtMigrateDirTpl" type="text" spellcheck="false" autocomplete="off" placeholder="{camera}/{date_us}">
+          </label>
+          <label class="mt-field mt-field-wide"><span>文件名模板（自动加 .mp4）</span>
+            <input id="mtMigrateNameTpl" type="text" spellcheck="false" autocomplete="off" placeholder="{date_us}_{time}">
+          </label>
         </div>
         <div class="mt-dest">
           <div class="mt-dest-info"><span>目标目录</span><code id="mtMigrateDest">未选择</code></div>
           <button class="pill" id="mtMigratePick" type="button">选择目录</button>
         </div>
-        <p class="mt-tip">目录结构：<code id="mtMigrateLayout">&lt;目标&gt;/&lt;摄像头&gt;/&lt;日期&gt;/&lt;原文件名&gt;</code>。只能选择飞牛授权且具有读写权限的目录；不能与当前录像目录或已关联目录相同或互相嵌套。最近 2 分钟内仍在写入的文件会自动跳过。</p>
+        <p class="mt-tip" id="mtMigrateLayout">&lt;目标&gt;/{camera}/{date_us}/{date_us}_{time}.mp4</p>
+        <p class="mt-tip mt-tpl-help">可用变量：<code>{camera}</code> 摄像头名 · <code>{date}</code> 2026-12-25 · <code>{date_us}</code> 2026_12_25 · <code>{time}</code> 14_30_00（按小时合并时为 14_00_00）· <code>{hour}</code> 14 · <code>{minute}</code> 30 · <code>{second}</code> 00 · <code>{orig}</code> 原文件名（不含扩展名）· <code>{start}</code> 时间戳。默认每天一个文件夹，文件名形如 <code>2026_12_25_14_30_00.mp4</code>。只能选择飞牛授权且具有读写权限的目录；不能与当前录像目录或已关联目录相同或互相嵌套。最近 2 分钟内仍在写入的文件会自动跳过。按小时合并迁移完成后，回滚会把合并后的整段文件恢复到原目录（不会拆回逐分钟原文件）。</p>
         <div class="mt-actions">
           <button class="pill" id="mtMigratePreview" type="button">预览迁移清单</button>
           <button class="pill on" id="mtMigrateRun" type="button" disabled>开始迁移</button>
@@ -459,6 +486,25 @@
       <span class="cam-hint" id="camHint">修改后需保存并重新扫描才会生效</span>
       <button class="pill" id="camCancel" type="button">取消</button>
       <button class="pill on" id="camSave" type="button" disabled>保存绑定</button>
+    </footer>
+  </div>
+</div>
+
+<!-- 切换摄像头 -->
+<div class="modal-mask" id="camSwitchModal" hidden>
+  <div class="modal cam-switch-modal" role="dialog" aria-modal="true" aria-labelledby="camSwitchTitle">
+    <header class="cam-head">
+      <div class="cam-head-txt">
+        <h3 id="camSwitchTitle">切换摄像头</h3>
+        <p class="cam-lead">选择要查看的摄像头。左下角按钮会记住当前位置；需要修改目录归属时再进入「设置绑定目录」。</p>
+      </div>
+      <button class="icon-btn" id="camSwitchClose" type="button" title="关闭" aria-label="关闭切换摄像头">✕</button>
+    </header>
+    <div class="cam-switch-list" id="camSwitchList" role="listbox" aria-label="摄像头列表"></div>
+    <footer class="cam-foot">
+      <span class="cam-hint">切换后左下角会记住当前摄像头</span>
+      <button class="pill" id="camSwitchSetup" type="button">设置绑定目录</button>
+      <button class="pill on" id="camSwitchDone" type="button">完成</button>
     </footer>
   </div>
 </div>

@@ -37,6 +37,8 @@
     camRoots: $("#camRoots"), camAddRoot: $("#camAddRoot"), camRescan: $("#camRescan"),
     camFolders: $("#camFolders"), camNames: $("#camNames"), camPreview: $("#camPreview"),
     camSummary: $("#camSummary"), camHint: $("#camHint"), camSave: $("#camSave"), camCancel: $("#camCancel"),
+    camSwitchModal: $("#camSwitchModal"), camSwitchClose: $("#camSwitchClose"),
+    camSwitchList: $("#camSwitchList"), camSwitchSetup: $("#camSwitchSetup"), camSwitchDone: $("#camSwitchDone"),
     mtOpenCameras: $("#mtOpenCameras"),
     multiBtn: $("#btnMulti"), multiModal: $("#multiModal"), multiClose: $("#multiClose"),
     multiSub: $("#multiSub"), multiPlay: $("#multiPlay"), multiClock: $("#multiClock"),
@@ -60,9 +62,11 @@
     mtMsg: $("#mtMsg"), mtRunning: $("#mtRunning"), mtRunTitle: $("#mtRunTitle"), mtRunPct: $("#mtRunPct"),
     mtRunBar: $("#mtRunBar"), mtRunProgress: $("#mtRunProgress"), mtRunText: $("#mtRunText"), mtCancel: $("#mtCancel"),
     mtServerTime: $("#mtServerTime"),
+    mtCamBar: $("#mtCamBar"), mtCameraSelect: $("#mtCameraSelect"), mtCamNote: $("#mtCamNote"),
     mtCompressEnabled: $("#mtCompressEnabled"), mtCompressTime: $("#mtCompressTime"),
     mtCompressAge: $("#mtCompressAge"), mtCompressMinMb: $("#mtCompressMinMb"),
     mtCompressHeight: $("#mtCompressHeight"), mtCompressCrf: $("#mtCompressCrf"),
+    mtCompressEncoder: $("#mtCompressEncoder"),
     mtCompressState: $("#mtCompressState"), mtCompressMeta: $("#mtCompressMeta"),
     mtCompressPreview: $("#mtCompressPreview"), mtCompressRun: $("#mtCompressRun"), mtCompressPlan: $("#mtCompressPlan"),
     mtCleanupEnabled: $("#mtCleanupEnabled"), mtCleanupTime: $("#mtCleanupTime"),
@@ -73,6 +77,7 @@
     mtCleanupState: $("#mtCleanupState"), mtCleanupPreview: $("#mtCleanupPreview"), mtCleanupRun: $("#mtCleanupRun"),
     mtCleanupPlan: $("#mtCleanupPlan"), mtTrashMeta: $("#mtTrashMeta"), mtTrashList: $("#mtTrashList"),
     mtMigrateEnabled: $("#mtMigrateEnabled"), mtMigrateTime: $("#mtMigrateTime"),
+    mtMigrateMerge: $("#mtMigrateMerge"), mtMigrateDirTpl: $("#mtMigrateDirTpl"), mtMigrateNameTpl: $("#mtMigrateNameTpl"),
     mtMigrateState: $("#mtMigrateState"), mtMigrateDest: $("#mtMigrateDest"), mtMigrateLayout: $("#mtMigrateLayout"),
     mtMigratePick: $("#mtMigratePick"), mtMigratePreview: $("#mtMigratePreview"), mtMigrateRun: $("#mtMigrateRun"),
     mtMigratePlan: $("#mtMigratePlan"), mtMigrateList: $("#mtMigrateList"),
@@ -102,10 +107,12 @@
     retries: 0,
     blocks: [],
     filter: { text: "", quick: "all" },
-    folder: null,     // 当前录像目录名，用于 localStorage 分桶
+    folder: null,     // 当前摄像头/目录名，用于 localStorage 分桶
+    camCur: null,     // 当前查看的摄像头；多摄像头时主时间轴只显示它
+    camChosen: false, // 本次会话是否已提示过多摄像头选择
     pending: null,    // 已定位但还没起播：{ i, off }，点播放时才真正加载
     fs: { path: "", dirs: [], selected: -1, mode: "root", onPick: null, writable: false },
-    mt: { state: null, plans: {}, timer: null, open: false, busy: false, pollBusy: false,
+    mt: { state: null, camera: "", plans: {}, timer: null, open: false, busy: false, pollBusy: false,
           previewing: null, tab: "compress", lastFinished: null, confirmResolve: null,
           prevFocus: null, msgTimer: null, globalRunning: null, globalTimer: null },
     multi: { open: false, cams: [], groups: {}, tiles: [], time: 0, playing: false,
@@ -180,9 +187,37 @@
   function ready() { el.msg.classList.add("hide"); }
 
   /* ----------------------------- 初始化 ----------------------------- */
+  function cameraList() {
+    const st = (S.cfg && S.cfg.stats) || {};
+    const list = (st.camera_stats || []).filter((c) => c && c.name && c.files > 0);
+    if (list.length) return list;
+    return (st.cameras || []).map((name) => ({ name, files: 0, bytes: 0, days: 0 }));
+  }
+  function cameraMulti() { return cameraList().length > 1; }
+  function cameraStat(name) {
+    return cameraList().find((c) => c.name === name) || null;
+  }
+  function ensureCurrentCamera(prefer = null) {
+    const list = cameraList();
+    const saved = localStorage.getItem("cam.camera") || "";
+    let pick = prefer || S.camCur;
+    if (!pick || !list.some((c) => c.name === pick)) pick = null;
+    if (!pick && saved && list.some((c) => c.name === saved)) pick = saved;
+    if (!pick && list.length) pick = list[0].name;
+    // 只有一个有录像的摄像头时，自动作为单摄像头用户处理，不显示切换列表
+    S.camCur = pick || null;
+    S.folder = S.camCur || (S.cfg && S.cfg.name) || "";
+    return S.camCur;
+  }
+  function camQ(cam) {
+    const c = cam === undefined ? S.camCur : cam;
+    return c ? `camera=${encodeURIComponent(c)}` : "";
+  }
+
   async function boot() {
     try {
       S.cfg = await api("/api/config");
+      ensureCurrentCamera();
       renderStats();
       pollMtGlobal();
       if (!S.mt.globalTimer) S.mt.globalTimer = setInterval(pollMtGlobal, 4000);
@@ -200,6 +235,7 @@
         return openFolderPicker("这个目录里没有可播放的片段，换一个试试");
       }
       await loadDays();
+      maybePromptCameraChoice();
     } catch (e) {
       el.msgSpin.classList.add("off");
       el.msgText.textContent = `初始化失败：${e.message}`;
@@ -208,22 +244,41 @@
 
   function renderStats() {
     const st = (S.cfg && S.cfg.stats) || {};
-    const cams = st.cameras || [];
-    el.camName.textContent = cams.length ? cams[0] : (S.cfg && S.cfg.name) || "未选择目录";
-    el.camName.title = cams.join("\n");
+    const list = cameraList();
+    const cams = list.map((c) => c.name);
+    ensureCurrentCamera();
+    const cur = cameraStat(S.camCur);
+    const total = list.length <= 1;
+    el.camName.textContent = S.camCur || (S.cfg && S.cfg.name) || "未选择摄像头";
+    el.camName.title = cams.length ? `摄像头：${cams.join("、")}` : "";
     const cacheMb = S.cfg && S.cfg.cache ? (S.cfg.cache.bytes / 1024 / 1024).toFixed(0) : 0;
+    const files = cur ? cur.files : (st.files || 0);
+    const bytes = cur ? cur.bytes : (st.bytes || 0);
+    const days = cur ? cur.days : (st.days || 0);
     el.sideStat.innerHTML = `
-      <div><i>片段</i><br><b>${(st.files || 0).toLocaleString()}</b></div>
-      <div><i>容量</i><br><b>${humanSize(st.bytes || 0)}</b></div>
-      <div><i>天数</i><br><b>${st.days || 0}</b></div>
+      <div><i>片段</i><br><b>${files.toLocaleString()}</b></div>
+      <div><i>容量</i><br><b>${humanSize(bytes)}</b></div>
+      <div><i>天数</i><br><b>${days}</b></div>
       <div><i>已缓存</i><br><b>${cacheMb} MB</b></div>`;
 
-    const name = (S.cfg && S.cfg.name) || "";
-    el.folderName.textContent = name || "选择文件夹";
-    el.folderName.title = (S.cfg && S.cfg.root) || "";
+    const name = S.camCur || (S.cfg && S.cfg.name) || "";
+    el.folderName.textContent = name || (cams.length > 1 ? "切换摄像头" : "设置绑定目录");
+    el.folderName.title = cams.length > 1 ? "切换摄像头或设置绑定目录" : "设置绑定目录";
     el.folder.classList.toggle("empty", !name);
+    if (el.folder2) el.folder2.textContent = cams.length > 1 ? "切换摄像头" : "设置绑定目录";
     S.folder = name;
+    if (el.multiBtn) el.multiBtn.hidden = cams.length <= 1;
     renderEncoder();
+  }
+
+  function maybePromptCameraChoice() {
+    if (S.camChosen) return;
+    const saved = localStorage.getItem("cam.camera") || "";
+    const list = cameraList();
+    if (list.length > 1 && !list.some((c) => c.name === saved)) {
+      S.camChosen = true;
+      openCamSwitch();
+    }
   }
 
   /* --------------------------- 扫描与轮询 --------------------------- */
@@ -262,15 +317,33 @@
         idleHint("这个文件夹里没有找到录像");
         return openFolderPicker("这个目录里没有可播放的片段，换一个试试");
       }
-      return loadDays();
+      ensureCurrentCamera();
+      renderStats();
+      await loadDays();
+      maybePromptCameraChoice();
+      return;
     }
   }
 
   async function loadDays() {
-    S.days = await api("/api/days");
+    const camAt = S.camCur;
+    const q = camQ();
+    const days = await api("/api/days" + (q ? `?${q}` : ""));
+    if (camAt !== S.camCur) return;  // 期间切换了摄像头，丢弃旧结果
+    S.days = days;
     if (!S.days.length) {
+      el.days.innerHTML = "";
+      el.daysEmpty.hidden = false;
+      el.filterCount.textContent = "共 0 天";
       el.msgSpin.classList.add("off");
-      el.msgText.textContent = "没有找到可回放的日期";
+      el.msgText.textContent = S.camCur ? `摄像头「${S.camCur}」没有找到可回放的录像` : "没有找到可回放的日期";
+      el.dayLabel.textContent = "—";
+      el.dayMeta.textContent = "";
+      el.miDate.textContent = "—";
+      el.miFacts.innerHTML = "";
+      S.date = null;
+      S.segs = [];
+      drawTimeline();
       return;
     }
     applyFilter();
@@ -395,11 +468,14 @@
 
     loading("读取当天索引…");
     let data;
+    const camAt = S.camCur;
     try {
-      data = await api(`/api/day?date=${date}`);
+      const q = camQ();
+      data = await api(`/api/day?date=${date}${q ? `&${q}` : ""}`);
     } catch (e) {
       return toast(`读取失败：${e.message}`, 4000);
     }
+    if (camAt !== S.camCur || S.date !== date) return;
     S.segs = data.segments;
     S.idx = -1;
     S.origin = 0;
@@ -1529,8 +1605,8 @@
   }
 
   function bindFolder() {
-    el.folder.onclick = () => openFolderPicker();
-    el.folder2.onclick = () => openFolderPicker();
+    el.folder.onclick = onFolderNav;
+    el.folder2.onclick = onFolderNav;
     el.fsCancel.onclick = closeFolderPicker;
     el.fsClose.onclick = closeFolderPicker;
     el.fsOk.onclick = fsConfirm;
@@ -1948,6 +2024,80 @@
     MT_PREVIEW_EL.migrate = el.mtMigratePreview;
   }
 
+  function mtCam() {
+    if (S.mt.camera) return S.mt.camera;
+    if (S.camCur) return S.camCur;
+    return (S.mt.state && S.mt.state.camera) || "";
+  }
+  function mtStateUrl() {
+    const cam = mtCam();
+    return "/api/maintenance" + (cam ? `?camera=${encodeURIComponent(cam)}` : "");
+  }
+  function mtCameraNames(st) {
+    const names = [];
+    for (const n of ((st && st.cameras) || [])) if (n && !names.includes(n)) names.push(n);
+    for (const c of cameraList()) if (c.name && !names.includes(c.name)) names.push(c.name);
+    return names;
+  }
+  function renderMtCameraBar(st) {
+    if (!el.mtCameraSelect && !el.mtCamNote) return;
+    if (el.mtCamBar) el.mtCamBar.hidden = false;
+    const names = mtCameraNames(st);
+    const cur = (st && st.camera) || mtCam();
+    if (el.mtCameraSelect) {
+      el.mtCameraSelect.innerHTML = "";
+      if (!names.length) el.mtCameraSelect.add(new Option("未绑定摄像头", ""));
+      for (const n of names) el.mtCameraSelect.add(new Option(n, n));
+      el.mtCameraSelect.value = names.includes(cur) ? cur : (names[0] || "");
+      el.mtCameraSelect.disabled = !names.length;
+    }
+    if (el.mtCamNote) {
+      el.mtCamNote.textContent = cur
+        ? `当前只显示并只处理摄像头「${cur}」的录像；三个定时任务按摄像头分别保存、互不影响。`
+        : "还没有绑定摄像头；任务会按全部录像处理。请先到「设置绑定目录」确认摄像头归属。";
+    }
+  }
+
+  function renderMtCompressEncoders(selected) {
+    const sel = el.mtCompressEncoder;
+    if (!sel) return;
+    const keep = selected || sel.value || "auto";
+    const enc = S.cfg && S.cfg.encoder;
+    const opts = (enc && Array.isArray(enc.options)) ? enc.options : [];
+    sel.innerHTML = "";
+    sel.add(new Option("自动（优先硬件）", "auto"));
+    let seen = { auto: true };
+    for (const o of opts) {
+      if (!o || !o.value || seen[o.value]) continue;
+      seen[o.value] = true;
+      const disabled = o.available === false;
+      const opt = new Option(`${o.label || o.value}${disabled ? "（不可用）" : ""}`, o.value);
+      opt.disabled = disabled;
+      sel.add(opt);
+    }
+    if (!seen.cpu) sel.add(new Option("CPU（兼容性最好，占用 CPU）", "cpu"));
+    for (const v of [keep, "auto", "cpu"]) {
+      if ([...sel.options].some((o) => o.value === v && !o.disabled)) { sel.value = v; break; }
+    }
+  }
+
+  function updateMigrateLayout() {
+    if (!el.mtMigrateLayout) return;
+    const merge = el.mtMigrateMerge && el.mtMigrateMerge.value === "hourly";
+    const dt = el.mtMigrateDirTpl ? (el.mtMigrateDirTpl.value.trim() || "{camera}/{date_us}") : "{camera}/{date_us}";
+    const nt = el.mtMigrateNameTpl ? (el.mtMigrateNameTpl.value.trim() || "{date_us}_{time}") : "{date_us}_{time}";
+    const vars = {
+      camera: mtCam() || "摄像头", date: "2026-12-25", date_us: "2026_12_25",
+      time: merge ? "14_00_00" : "14_30_00", hour: "14", minute: merge ? "00" : "30",
+      second: "00", orig: "2026_12_25_14_30_00", start: "1798170600",
+    };
+    const sub = (tpl) => tpl.replace(/\{(\w+)\}/g, (m, k) => (k in vars ? vars[k] : m)).replace(/\/+/g, "/").replace(/^\/+|\/+$/g, "");
+    const d = sub(dt), n = sub(nt);
+    const dest = (S.mt.state?.config?.migrate?.dest) || "";
+    el.mtMigrateLayout.textContent = `样例：${dest ? dest.replace(/[\\/]+$/, "") + "/" : "<目标>/"}${d ? d + "/" : ""}${n}.mp4`
+      + (merge ? "（按小时合并：每小时一个文件）" : "（每个片段一个文件）");
+  }
+
   function mtMsg(text, kind = "") {
     clearTimeout(S.mt.msgTimer);
     if (!text) {
@@ -2013,10 +2163,12 @@
     setState(el.mtCompressState, cfg.compress.enabled);
     setState(el.mtCleanupState, cfg.cleanup.enabled);
     setState(el.mtMigrateState, cfg.migrate.enabled);
+    renderMtCameraBar(st);
     el.mtMigrateDest.textContent = cfg.migrate.dest || "未选择";
     el.mtMigrateDest.title = cfg.migrate.dest || "";
     const comp = st.compressed || { count: 0, saved: 0 };
-    const compText = `已压缩记录：${comp.count} 个` + (comp.saved ? ` · 累计省下 ${humanSize(comp.saved)}` : "");
+    const camTxt = st.camera ? `摄像头「${st.camera}」` : "";
+    const compText = `${camTxt}已压缩记录：${comp.count} 个` + (comp.saved ? ` · 累计省下 ${humanSize(comp.saved)}` : "");
     el.mtCompressMeta.textContent = compText;
     el.mtCompressedMeta.textContent = compText;
     if (el.mtServerTime) {
@@ -2058,6 +2210,9 @@
       el.mtCompressCrf.add(new Option(`CRF ${c.crf}`, String(c.crf)));
       el.mtCompressCrf.value = String(c.crf);
     }
+    const encWant = c.encoder || "auto";
+    renderMtCompressEncoders(encWant);
+    if (el.mtCompressEncoder) el.mtCompressEncoder.value = encWant;
     el.mtCleanupEnabled.checked = !!cl.enabled;
     el.mtCleanupTime.value = cl.time || "03:00";
     el.mtCleanupMode.value = cl.mode === "delete" ? "delete" : "recycle";
@@ -2068,6 +2223,10 @@
     updateCleanupModeUi();
     el.mtMigrateEnabled.checked = !!m.enabled;
     el.mtMigrateTime.value = m.time || "04:00";
+    if (el.mtMigrateMerge) el.mtMigrateMerge.value = m.merge === "hourly" ? "hourly" : "none";
+    if (el.mtMigrateDirTpl) el.mtMigrateDirTpl.value = m.dir_template || "{camera}/{date_us}";
+    if (el.mtMigrateNameTpl) el.mtMigrateNameTpl.value = m.name_template || "{date_us}_{time}";
+    updateMigrateLayout();
     renderMtState();
   }
 
@@ -2087,6 +2246,7 @@
         min_mb: readMtInt(el.mtCompressMinMb, "最小文件体积"),
         height: Number(el.mtCompressHeight.value),
         crf: readMtInt(el.mtCompressCrf, "CRF"),
+        encoder: (el.mtCompressEncoder && el.mtCompressEncoder.value) || "auto",
       } };
     }
     if (task === "cleanup") {
@@ -2106,18 +2266,26 @@
       } };
     }
     if (!el.mtMigrateTime.value) throw new Error("请填写迁移执行时间");
+    const dir_template = el.mtMigrateDirTpl ? el.mtMigrateDirTpl.value.trim() : "{camera}/{date_us}";
+    const name_template = el.mtMigrateNameTpl ? el.mtMigrateNameTpl.value.trim() : "{date_us}_{time}";
+    if (!dir_template) throw new Error("请填写目录模板");
+    if (!name_template) throw new Error("请填写文件名模板");
     return { migrate: {
       enabled: el.mtMigrateEnabled.checked,
       time: el.mtMigrateTime.value,
+      merge: (el.mtMigrateMerge && el.mtMigrateMerge.value === "hourly") ? "hourly" : "none",
+      dir_template, name_template,
     } };
   }
 
   async function saveMtTask(task) {
     const patch = readMtPatch(task);
+    const cam = mtCam();
+    const body = cam ? Object.assign({ camera: cam }, patch) : patch;
     const st = await api("/api/maintenance/config", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(patch),
+      body: JSON.stringify(body),
     });
     applyMtState(st);
     return st;
@@ -2150,8 +2318,8 @@
     if (task === "cleanup" && el.mtCleanupEnabled.checked) {
       const del = el.mtCleanupMode.value === "delete";
       const maxGb = Number(el.mtCleanupMaxGb.value || 0);
-      const rules = [`早于 ${el.mtCleanupKeep.value || 30} 天的录像`];
-      if (maxGb > 0) rules.push(`录像库总大小超过 ${maxGb} GB 后最旧优先补清`);
+      const rules = [`摄像头「${mtCam() || "全部"}」中早于 ${el.mtCleanupKeep.value || 30} 天的录像`];
+      if (maxGb > 0) rules.push(`该摄像头录像库总大小超过 ${maxGb} GB 后最旧优先补清`);
       const trashDays = el.mtCleanupTrashDays.value || 7;
       const trashMaxGb = Number(el.mtCleanupTrashMaxGb.value || 0);
       const trashRules = [`回收站超过 ${trashDays} 天`];
@@ -2160,8 +2328,8 @@
         ? `直接彻底删除（不进入回收站，无法恢复，立即释放空间）`
         : `移入回收目录（可在回收站按批次恢复，不会立即释放空间），回收站满足任意一条即彻底清除：${trashRules.join(" 或 ")}`;
       const ok = await confirmMt({
-        title: "开启每日定时清理？",
-        message: `开启后每天 ${el.mtCleanupTime.value || "03:00"} 自动清理，满足任意一条即执行：${rules.join(" 或 ")}。\n处理方式：${action}。\n可随时关闭定时清理。`,
+        title: `开启摄像头「${mtCam() || "全部"}」的每日定时清理？`,
+        message: `开启后每天 ${el.mtCleanupTime.value || "03:00"} 只清理摄像头「${mtCam() || "全部"}」的录像，满足任意一条即执行：${rules.join(" 或 ")}。\n处理方式：${action}。\n可随时关闭定时清理，不影响其他摄像头。`,
         okLabel: "开启",
         danger: true,
       });
@@ -2172,9 +2340,12 @@
     }
     if (task === "migrate" && el.mtMigrateEnabled.checked) {
       const dest = S.mt.state?.config?.migrate?.dest || "";
+      const mergeTxt = el.mtMigrateMerge && el.mtMigrateMerge.value === "hourly" ? "按小时合并成一个文件" : "不合并，每个片段一个文件";
+      const dirTpl = (el.mtMigrateDirTpl && el.mtMigrateDirTpl.value.trim()) || "{camera}/{date_us}";
+      const nameTpl = (el.mtMigrateNameTpl && el.mtMigrateNameTpl.value.trim()) || "{date_us}_{time}";
       const ok = await confirmMt({
-        title: "开启每日定时迁移？",
-        message: `开启后每天 ${el.mtMigrateTime.value || "04:00"} 自动把当前活动目录里的旧录像归档到：\n${dest}\n逐个复制并校验 SHA-256 后才删除源文件；完成后原目录继续作为活动目录，目标目录关联进来合并显示；失败自动回滚。`,
+        title: `开启摄像头「${mtCam() || "全部"}」的每日定时迁移？`,
+        message: `开启后每天 ${el.mtMigrateTime.value || "04:00"} 只迁移摄像头「${mtCam() || "全部"}」在活动目录里的旧录像到：\n${dest}\n目录模板：${dirTpl}\n文件名模板：${nameTpl}.mp4\n文件合并：${mergeTxt}\n逐个复制并校验 SHA-256 后才删除源文件；完成后原目录继续作为活动目录，目标目录关联进来合并显示；失败自动回滚。不影响其他摄像头。`,
         okLabel: "开启",
       });
       if (!ok) {
@@ -2203,12 +2374,13 @@
       const plan = await api("/api/maintenance/preview", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ task }),
+        body: JSON.stringify({ task, camera: mtCam() }),
       });
       S.mt.plans[task] = plan;
+      S.mt.planCam = plan.camera || mtCam();
       renderPlan(task, plan);
       if (!plan.summary.files) mtMsg("没有符合条件的片段", "ok");
-      else if (task === "migrate" && plan.summary.conflicts) mtMsg("目标目录存在同名文件，请先处理冲突", "err");
+      else if (task === "migrate" && plan.summary.conflicts) mtMsg("目标路径存在冲突（同名文件或模板生成了重复文件名），请先调整", "err");
       else mtMsg("清单已生成，确认后才会执行", "ok");
     } catch (e) {
       delete S.mt.plans[task];
@@ -2222,24 +2394,34 @@
 
   function planSummaryLines(task, plan) {
     const s = plan.summary || {};
+    const camTxt = s.camera ? `摄像头「${s.camera}」· ` : "";
     if (task === "compress") {
-      return { title: `将压缩 ${s.files} 个片段`, meta: `共 ${humanSize(s.bytes || 0)} · 早于 ${s.min_age_days} 天 · ${s.height}p / CRF ${s.crf}` };
+      const enc = s.encoder_label || s.encoder || "";
+      const est = s.est_saved_bytes > 0
+        ? ` · 预计可省约 ${humanSize(s.est_saved_bytes)}（压缩率约 ${s.est_saved_pct}%，压缩后约 ${humanSize(s.est_after_bytes || 0)}）`
+        : (s.files ? " · 预计压缩后体积不会明显变小" : "");
+      return {
+        title: `${camTxt}将压缩 ${s.files} 个未压缩片段`,
+        meta: `共 ${humanSize(s.bytes || 0)}${est} · 早于 ${s.min_age_days} 天 · ${s.height}p / CRF ${s.crf} · 硬件编码：${enc}`,
+      };
     }
     if (task === "cleanup") {
       const del = s.mode === "delete";
       const rules = [`早于 ${s.keep_days} 天`];
-      if (s.max_gb > 0) rules.push(`录像库超过 ${s.max_gb} GB 时最旧优先补清`);
+      if (s.max_gb > 0) rules.push(`当前摄像头录像库超过 ${s.max_gb} GB 时最旧优先补清`);
       const trashRule = s.trash_max_gb > 0
         ? `回收站超过 ${s.trash_days} 天或超过 ${s.trash_max_gb} GB（任一条件）`
         : `回收站超过 ${s.trash_days} 天`;
       const tail = del ? "直接彻底删除" : `移入回收目录 · ${trashRule}时彻底清除`;
       return {
-        title: `${del ? "将彻底删除" : "将移入回收目录"} ${s.files} 个片段`,
+        title: `${camTxt}${del ? "将彻底删除" : "将移入回收目录"} ${s.files} 个片段`,
         meta: `共 ${humanSize(s.bytes || 0)} · 满足任意一条：${rules.join(" / ")} · 清理前 ${humanSize(s.total_bytes || 0)} → 清理后 ${humanSize(s.remaining_bytes || 0)} · ${tail}`,
       };
     }
     const skipped = s.skipped_recent ? ` · 已跳过最近写入 ${s.skipped_recent} 个` : "";
-    return { title: `将迁移 ${s.files} 个片段`, meta: `共 ${humanSize(s.bytes || 0)} · 目标 ${s.dest || ""}${skipped}` };
+    const merge = s.merge === "hourly" ? ` · 按小时合并为 ${s.outputs != null ? s.outputs : "?"} 个文件` : " · 不合并";
+    const tpl = s.dir_template ? ` · 规则 ${s.dir_template}/${s.name_template}.mp4` : "";
+    return { title: `${camTxt}将迁移 ${s.files} 个片段`, meta: `共 ${humanSize(s.bytes || 0)}${merge} · 目标 ${s.dest || ""}${tpl}${skipped}` };
   }
 
   function renderPlan(task, plan) {
@@ -2256,6 +2438,12 @@
     const trashPurge = (task === "cleanup" && s.trash_purge) || { batches: 0, files: 0, bytes: 0 };
     const hasWork = !!(s.files || (task === "cleanup" && trashPurge.batches > 0));
     let html = `<div class="mt-plan-head"><b>${esc(head.title)}</b><span>${esc(head.meta)}</span></div>`;
+    if (task === "compress" && s.files > 0) {
+      const enc = s.encoder_label || s.encoder || "";
+      const probeNote = s.probed < s.files ? `（已探测 ${s.probed}/${s.files} 个文件，其余按常见 2304×1296 分辨率估算）` : `（已探测全部 ${s.files} 个文件）`;
+      html += `<div class="mt-plan-tip mt-plan-est"><b>压缩收益预估：</b>当前 ${s.files} 个未压缩片段共 ${humanSize(s.bytes || 0)}，压缩后约 ${humanSize(s.est_after_bytes || 0)}，预计节省约 ${humanSize(s.est_saved_bytes || 0)}，压缩率约 ${s.est_saved_pct || 0}%（体积降到原来的 ${s.est_after_pct || 0}%）。编码器：${esc(enc)}${s.encoder_note ? `（${esc(s.encoder_note)}）` : ""}${probeNote}。</div>`;
+      if (s.note) html += `<div class="mt-plan-note">${esc(s.note)}</div>`;
+    }
     if (task === "cleanup") {
       const del = s.mode === "delete";
       if (del) {
@@ -2274,8 +2462,14 @@
     if (task === "migrate" && s.skipped_recent > 0) {
       html += `<div class="mt-plan-tip">最近 2 分钟内仍在写入的 ${s.skipped_recent} 个文件已自动跳过，避免影响摄像头录像；下次迁移时会再处理。</div>`;
     }
+    if (task === "migrate" && s.files > 0) {
+      const layout = s.dir_template ? `${s.dir_template}/${s.name_template}.mp4` : (s.layout || "");
+      html += `<div class="mt-plan-tip">归档规则：<code>${esc(layout)}</code> · ${s.merge === "hourly"
+        ? `按小时合并：${s.files} 个片段将合并为 ${s.outputs != null ? s.outputs : "?"} 个文件（合并期间会核对源文件未被改写，失败回退重编码，校验可播放后才替换源文件）`
+        : "不合并：每个片段生成一个文件，逐个复制并校验 SHA-256 后才删除源文件"}。</div>`;
+    }
     if (task === "migrate" && s.conflicts) {
-      html += `<div class="mt-plan-warn">目标目录已有 ${s.conflicts} 个同名文件。为避免覆盖，请先更换目标目录或处理冲突；存在冲突时无法开始迁移。</div>`;
+      html += `<div class="mt-plan-warn">有 ${s.conflicts} 个输出目标存在冲突：目标目录已有同名文件，或当前模板让多个片段映射到同一路径。为避免覆盖不会开始迁移，请更换目标目录或调整目录/文件名模板。</div>`;
     }
     if (!hasWork) {
       const empty = task === "compress" ? "没有待压缩的新片段（可能已压缩、未达体积阈值或还不够旧）"
@@ -2289,7 +2483,15 @@
         let dest = "";
         if (task === "migrate") {
           const cls = it.conflict ? " warn" : "";
-          dest = `<div class="mt-item-dest${cls}">→ ${esc(it.dest_rel)}${it.conflict ? "（目标已存在同名文件）" : ""}</div>`;
+          dest = `<div class="mt-item-dest${cls}">→ ${esc(it.dest_rel)}${s.merge === "hourly" ? "（按小时合并）" : ""}${it.conflict ? "（目标冲突：同名或模板重复）" : ""}</div>`;
+        } else if (task === "compress" && it.est_after != null) {
+          const dims = (it.width && it.height) ? `${it.width}×${it.height}` : "分辨率未探测";
+          const vcodec = it.vcodec ? ` · ${esc(it.vcodec)}` : "";
+          const dur = it.dur ? ` · ${Math.round(it.dur)} 秒` : "";
+          const est = it.est_ratio > 0
+            ? `预计压缩后 ${humanSize(it.est_after)}，省 ${humanSize(it.est_saved)}（压缩率 ${it.est_ratio}%）`
+            : "预计压缩后不会更小（会保持原样）";
+          dest = `<div class="mt-item-dest">${dims}${vcodec}${dur} · ${est}</div>`;
         }
         return `<div class="mt-item">
           <div class="mt-item-name" title="${esc(it.rel)}">${esc(it.rel)}</div>
@@ -2319,16 +2521,20 @@
     const hasWork = !!(s.files || (task === "cleanup" && trashPurge.batches > 0));
     if (!hasWork) return;
     if (task === "compress") {
+      const estLine = s.est_saved_bytes > 0
+        ? `\n预计可节省约 ${humanSize(s.est_saved_bytes)}（压缩率约 ${s.est_saved_pct}%），压缩后约 ${humanSize(s.est_after_bytes || 0)}。`
+        : "";
       const ok = await confirmMt({
-        title: "开始压缩？",
-        message: `将压缩 ${s.files} 个片段，共 ${humanSize(s.bytes || 0)}。\n压缩会先写临时文件，校验完整后替换原文件，保留原文件名与时间戳；压缩后没变小的文件保持原样。执行期间建议暂停回放。`,
+        title: `开始压缩摄像头「${s.camera || mtCam() || "全部"}」的录像？`,
+        message: `将压缩 ${s.files} 个未压缩片段，共 ${humanSize(s.bytes || 0)}。${estLine}\n编码器：${s.encoder_label || s.encoder || "CPU"}${s.encoder_note ? `（${s.encoder_note}）` : ""}。\n压缩会先写临时文件，校验完整后替换原文件，保留原文件名与时间戳；压缩后没变小的文件保持原样；硬件编码失败时自动回退 CPU。执行期间建议暂停回放。`,
         okLabel: "开始压缩",
       });
       if (!ok) return;
     } else if (task === "cleanup") {
       const del = s.mode === "delete";
-      const rules = [`早于 ${s.keep_days} 天`];
-      if (s.max_gb > 0) rules.push(`录像库总大小超过 ${s.max_gb} GB`);
+      const camLabel = s.camera || mtCam() || "全部";
+      const rules = [`摄像头「${camLabel}」中早于 ${s.keep_days} 天`];
+      if (s.max_gb > 0) rules.push(`该摄像头录像库总大小超过 ${s.max_gb} GB`);
       const trashRules = [`回收站超过 ${s.trash_days} 天`];
       if (s.trash_max_gb > 0) trashRules.push(`回收站总大小超过 ${s.trash_max_gb} GB`);
       const lines = [];
@@ -2350,9 +2556,14 @@
       });
       if (!ok) return;
     } else {
+      const mergeTxt = s.merge === "hourly"
+        ? `按小时合并为 ${s.outputs != null ? s.outputs : "?"} 个文件`
+        : "不合并，每个片段一个文件";
       const ok = await confirmMt({
-        title: "开始迁移？",
-        message: `将把 ${s.files} 个片段（共 ${humanSize(s.bytes || 0)}）归档到：\n${s.dest || ""}\n按“摄像头/日期/原文件名”保存；逐个复制并校验 SHA-256 后才删除源文件。完成后原目录继续作为活动目录，新目录关联进来合并显示；失败或取消会自动回滚。`,
+        title: `开始迁移摄像头「${s.camera || mtCam() || "全部"}」的录像？`,
+        message: `将把 ${s.files} 个片段（共 ${humanSize(s.bytes || 0)}）归档到：\n${s.dest || ""}\n归档规则：${s.dir_template || "{camera}/{date_us}"}/${s.name_template || "{date_us}_{time}"}.mp4\n文件合并：${mergeTxt}。\n${s.merge === "hourly"
+          ? "合并期间会核对源文件未被改写，合并后校验可播放并核对源文件未变化才替换；失败或取消会自动回滚到原目录。"
+          : "逐个复制并校验 SHA-256 后才删除源文件；失败或取消会自动回滚。"}\n完成后原目录继续作为活动目录，新目录关联进来合并显示。`,
         okLabel: "开始迁移",
       });
       if (!ok) return;
@@ -2527,7 +2738,7 @@
     el.mtMigrateList.innerHTML = list.slice(0, 8).map((m) => {
       const stTxt = statusText(m.status);
       const cls = m.status === "done" ? "ok" : (m.status === "rolled_back" ? "warn" : "fail");
-      const sub = `${m.files} 个 · ${humanSize(m.bytes || 0)}<br>${esc(m.source_root)} → ${esc(m.dest_root)}${m.error ? `<br><span class="mt-status fail">${esc(m.error)}</span>` : ""}`;
+      const sub = `${m.files} 个 · ${humanSize(m.bytes || 0)}${m.merge === "hourly" ? " · 按小时合并" : ""}<br>${esc(m.source_root)} → ${esc(m.dest_root)}${m.error ? `<br><span class="mt-status fail">${esc(m.error)}</span>` : ""}`;
       const act = m.can_rollback
         ? `<div class="mt-list-act"><button class="pill" type="button" data-rollback="${esc(m.id)}">回滚</button></div>`
         : `<div class="mt-list-act"><span class="mt-status ${cls}">${esc(stTxt)}</span></div>`;
@@ -2570,12 +2781,12 @@
 
   function historySummary(h) {
     const s = h.summary || {};
-    if (h.task === "compress") return `压缩 ${s.compressed || 0} 个，跳过 ${s.skipped || 0} 个，失败 ${s.failed || 0} 个，省下 ${humanSize(s.saved || 0)}`;
+    if (h.task === "compress") return `压缩 ${s.compressed || 0} 个，跳过 ${s.skipped || 0} 个，失败 ${s.failed || 0} 个，省下 ${humanSize(s.saved || 0)}${s.encoder ? `（${s.encoder}）` : ""}`;
     if (h.task === "cleanup") {
       if (s.mode === "delete") return `彻底删除 ${s.deleted || 0} 个，释放 ${humanSize(s.freed || s.bytes || 0)}`;
       return `移入回收目录 ${s.moved != null ? s.moved : (s.files || 0)} 个，彻底清除过期 ${((s.purged || {}).files) || 0} 个`;
     }
-    if (h.task === "migrate") return `已归档 ${s.files || 0} 个到 ${s.dest || "新目录"}（原目录保持活动）`;
+    if (h.task === "migrate") return `已归档 ${s.files || 0} 个片段到 ${s.dest || "新目录"}${s.merge === "hourly" ? `（按小时合并为 ${s.outputs || 0} 个文件）` : ""}（原目录保持活动）`;
     if (h.task === "restore") return `已恢复 ${s.files || 0} 个`;
     if (h.task === "rollback_migration") return `已回滚 ${s.files || 0} 个并解除归档目录关联`;
     return `${h.files || 0} 个`;
@@ -2594,7 +2805,7 @@
       const sum = h.status === "failed" && h.error ? h.error : historySummary(h);
       return `<div class="mt-list-item">
         <div class="mt-list-main">
-          <div class="mt-list-title">${esc(MT_LABEL[h.task] || h.task)} · ${h.manual ? "手动" : "定时"} · ${when}</div>
+          <div class="mt-list-title">${esc(MT_LABEL[h.task] || h.task)}${h.camera ? ` · ${esc(h.camera)}` : ""} · ${h.manual ? "手动" : "定时"} · ${when}</div>
           <div class="mt-list-sub">${esc(sum)}</div>
         </div>
         <div class="mt-list-act"><span class="mt-status ${cls}">${esc(stTxt)}</span></div>
@@ -2621,6 +2832,7 @@
     });
     el.mtTrashList.querySelectorAll("button").forEach((b) => { b.disabled = busy; });
     el.mtMigrateList.querySelectorAll("button").forEach((b) => { b.disabled = busy; });
+    if (el.mtCameraSelect) el.mtCameraSelect.disabled = busy || !mtCameraNames(S.mt.state).length;
     el.mtCancel.disabled = busy ? !!(S.mt.state?.running?.cancel_requested) : false;
   }
 
@@ -2630,7 +2842,7 @@
     const prev = S.mt.state;
     const prevRunning = !!prev?.running;
     try {
-      const st = await api("/api/maintenance");
+      const st = await api(mtStateUrl());
       S.mt.globalRunning = st.running;
       const nowRunning = !!st.running;
       applyMtState(st);
@@ -2660,10 +2872,15 @@
 
   async function refreshMt(fillForm = false) {
     try {
-      const st = await api("/api/maintenance");
+      const st = await api(mtStateUrl());
       applyMtState(st);
       if (fillForm) fillMtForm(st);
-      // 预览计划已不在服务端状态里，刷新时继续保留当前会话中尚未执行的预览
+      // 预览计划已不在服务端状态里；切了摄像头就丢弃旧摄像头的预览，否则保留尚未执行的预览
+      if (S.mt.planCam && st.camera !== S.mt.planCam) {
+        S.mt.plans = {};
+        ["compress", "cleanup", "migrate"].forEach((t) => renderPlan(t, null));
+      }
+      S.mt.planCam = st.camera || "";
       ["compress", "cleanup", "migrate"].forEach((task) => {
         if (S.mt.plans[task]) renderPlan(task, S.mt.plans[task]);
       });
@@ -3000,11 +3217,88 @@
     }
   }
 
+  function onFolderNav() {
+    if (cameraList().length > 1) openCamSwitch();
+    else if (cameraList().length === 1) openCamModal();
+    else if (S.cfg && S.cfg.root) openCamModal();
+    else openFolderPicker();
+  }
+
+  async function switchCamera(name) {
+    if (!name) return;
+    const changed = name !== S.camCur;
+    S.camCur = name;
+    S.camChosen = true;
+    try { localStorage.setItem("cam.camera", name); } catch (_) {}
+    S.folder = name;
+    S.mt.camera = name;
+    if (S.mt.state && S.mt.state.camera !== name) {
+      S.mt.state = null;
+      S.mt.plans = {};
+    }
+    renderStats();
+    if (changed) {
+      resetPlayer();
+      S.date = null;
+      S.segs = [];
+      S.days = [];
+      el.days.innerHTML = "";
+      drawTimeline();
+      await loadDays();
+      if (multiActive()) await multiReloadDay();
+      if (S.mt.open) refreshMt(true);
+    }
+  }
+
+  function closeCamSwitch() {
+    if (!el.camSwitchModal) return;
+    el.camSwitchModal.hidden = true;
+    S.camSwitchPrev = null;
+  }
+
+  function renderCamSwitch() {
+    if (!el.camSwitchList) return;
+    const list = cameraList().slice().sort((a, b) => a.name.localeCompare(b.name, "zh"));
+    el.camSwitchList.innerHTML = "";
+    for (const c of list) {
+      const b = document.createElement("button");
+      b.type = "button";
+      b.className = "cam-switch-item" + (c.name === S.camCur ? " on" : "");
+      b.dataset.cam = c.name;
+      b.setAttribute("role", "option");
+      b.setAttribute("aria-selected", c.name === S.camCur ? "true" : "false");
+      const icon = c.name === S.camCur ? "●" : "○";
+      b.innerHTML = `<span class="cam-switch-ico" aria-hidden="true">${icon}</span>
+        <span class="cam-switch-main"><span class="cam-switch-name">${esc(c.name)}</span>
+        <span class="cam-switch-meta">${(c.files || 0).toLocaleString()} 个片段 · ${c.days || 0} 天 · ${humanSize(c.bytes || 0)}</span></span>`;
+      b.onclick = async () => {
+        closeCamSwitch();
+        await switchCamera(c.name);
+      };
+      el.camSwitchList.appendChild(b);
+    }
+    if (!list.length) el.camSwitchList.innerHTML = `<p class="cam-switch-empty">还没有找到摄像头，请先在「设置绑定目录」中关联录像目录并确认归属。</p>`;
+  }
+
+  function openCamSwitch() {
+    if (!el.camSwitchModal) return openCamModal();
+    S.camChosen = true;
+    S.camSwitchPrev = document.activeElement;
+    el.side.classList.remove("open");
+    if (el.camModal) el.camModal.hidden = true;
+    renderCamSwitch();
+    el.camSwitchModal.hidden = false;
+    setTimeout(() => {
+      const first = el.camSwitchList && el.camSwitchList.querySelector(".cam-switch-item.on") || el.camSwitchClose;
+      try { first && first.focus(); } catch (_) {}
+    }, 40);
+  }
+
   function bindCameras() {
     if (!el.camModal) return;
     el.camBtn.onclick = openCamModal;
     el.camBtnSide.onclick = () => openCamModal();
-    if (el.mtOpenCameras) el.mtOpenCameras.onclick = openCamModal;
+    if (el.mtOpenCameras) el.mtOpenCameras.onclick = () => { closeMaintenance(); openCamModal(); };
     el.camClose.onclick = () => closeCamModal();
     el.camCancel.onclick = () => closeCamModal();
     el.camModal.addEventListener("click", (e) => {
@@ -3013,12 +3307,30 @@
     el.camSave.onclick = camSaveBindings;
     el.camAddRoot.onclick = camAddRoot;
     el.camRescan.onclick = camRescan;
+    if (el.camSwitchModal) {
+      el.camSwitchClose.onclick = closeCamSwitch;
+      el.camSwitchDone.onclick = closeCamSwitch;
+      el.camSwitchModal.addEventListener("click", (e) => {
+        if (e.target === el.camSwitchModal) closeCamSwitch();
+      });
+      el.camSwitchSetup.onclick = () => {
+        closeCamSwitch();
+        openCamModal();
+      };
+      document.addEventListener("keydown", (e) => {
+        if (e.key === "Escape" && el.camSwitchModal && !el.camSwitchModal.hidden) {
+          e.preventDefault();
+          closeCamSwitch();
+        }
+      });
+    }
   }
 
   async function openMaintenance() {
     if (!el.mtModal) return;
     S.mt.prevFocus = document.activeElement;
     S.mt.open = true;
+    S.mt.camera = S.camCur || S.mt.camera || "";
     el.side.classList.remove("open");
     el.mtModal.hidden = false;
     setMtTab(S.mt.tab || "compress");
@@ -3049,9 +3361,11 @@
   }
 
   function setMigrateDest(path) {
+    const cam = mtCam();
+    const body = cam ? { camera: cam, migrate: { dest: path } } : { migrate: { dest: path } };
     return api("/api/maintenance/config", {
       method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ migrate: { dest: path } }),
+      body: JSON.stringify(body),
     }).then((st) => {
       applyMtState(st);
       delete S.mt.plans.migrate;
@@ -3062,6 +3376,18 @@
       mtMsg(`保存目标目录失败：${e.message}`, "err");
       toast(`保存目标目录失败：${e.message}`, 4000);
     });
+  }
+
+  async function onMtCameraChange() {
+    if (!el.mtCameraSelect) return;
+    const name = el.mtCameraSelect.value || "";
+    if (name === mtCam()) return;
+    S.mt.camera = name;
+    S.mt.plans = {};
+    S.mt.planCam = name;
+    ["compress", "cleanup", "migrate"].forEach((t) => renderPlan(t, null));
+    mtMsg("");
+    await refreshMt(true);
   }
 
   function bindMaintenance() {
@@ -3094,14 +3420,20 @@
     });
 
     const compressNodes = [el.mtCompressEnabled, el.mtCompressTime, el.mtCompressAge,
-      el.mtCompressMinMb, el.mtCompressHeight, el.mtCompressCrf];
+      el.mtCompressMinMb, el.mtCompressHeight, el.mtCompressCrf, el.mtCompressEncoder].filter(Boolean);
     const cleanupNodes = [el.mtCleanupEnabled, el.mtCleanupTime, el.mtCleanupMode,
-      el.mtCleanupKeep, el.mtCleanupMaxGb, el.mtCleanupTrashDays, el.mtCleanupTrashMaxGb];
-    const migrateNodes = [el.mtMigrateEnabled, el.mtMigrateTime];
+      el.mtCleanupKeep, el.mtCleanupMaxGb, el.mtCleanupTrashDays, el.mtCleanupTrashMaxGb].filter(Boolean);
+    const migrateNodes = [el.mtMigrateEnabled, el.mtMigrateTime, el.mtMigrateMerge,
+      el.mtMigrateDirTpl, el.mtMigrateNameTpl].filter(Boolean);
     compressNodes.forEach((n) => n.addEventListener("change", () => onMtChange("compress")));
-    el.mtCleanupMode.addEventListener("change", updateCleanupModeUi);
+    if (el.mtCleanupMode) el.mtCleanupMode.addEventListener("change", updateCleanupModeUi);
     cleanupNodes.forEach((n) => n.addEventListener("change", () => onMtChange("cleanup")));
     migrateNodes.forEach((n) => n.addEventListener("change", () => onMtChange("migrate")));
+    [el.mtMigrateMerge, el.mtMigrateDirTpl, el.mtMigrateNameTpl].filter(Boolean).forEach((n) => {
+      n.addEventListener("input", updateMigrateLayout);
+      n.addEventListener("change", updateMigrateLayout);
+    });
+    if (el.mtCameraSelect) el.mtCameraSelect.addEventListener("change", onMtCameraChange);
 
     el.mtCompressPreview.onclick = () => previewMt("compress");
     el.mtCleanupPreview.onclick = () => previewMt("cleanup");
@@ -3601,13 +3933,23 @@
     if (el.multiGrid) el.multiGrid.innerHTML = "";
   }
 
-  function multiOpen() {
+  async function multiOpen() {
     if (S.multi.open) return;
-    if (!S.date || !S.segs.length) {
+    if (!S.date) {
       toast("请先选择一个有录像的日期，再打开多画面回放", 3500);
       return;
     }
-    const { cams, groups } = multiBuildGroups(S.segs);
+    const date = S.date;
+    let allSegs = S.segs;
+    if (cameraMulti()) {
+      try {
+        const d = await api(`/api/day?date=${date}`);
+        allSegs = d.segments || [];
+      } catch (e) {
+        return toast(`读取多摄像头录像失败：${e.message}`, 4000);
+      }
+    }
+    const { cams, groups } = multiBuildGroups(allSegs);
     if (!cams.length) return toast("当前日期没有摄像头录像");
     const m = S.multi;
     m.prevFocus = document.activeElement;
@@ -3653,8 +3995,8 @@
     const date = S.date;
     let data;
     try { data = await api(`/api/day?date=${date}`); } catch (_) { return; }
-    S.segs = data.segments || [];
-    const { cams, groups } = multiBuildGroups(S.segs);
+    const allSegs = data.segments || [];
+    const { cams, groups } = multiBuildGroups(allSegs);
     if (!cams.length) {
       multiClose();
       toast("该日期已没有可播放的录像", 3500);

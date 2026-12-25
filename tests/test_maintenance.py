@@ -18,6 +18,12 @@ sys.path.insert(0, str(ROOT))
 import server  # noqa: E402
 
 
+def default_migrated_path(dest, camera, start_ts):
+    """默认模板 {camera}/{date_us}/{date_us}_{time}.mp4 的目标路径（本地时间）。"""
+    dt = datetime.fromtimestamp(int(start_ts))
+    return Path(dest) / camera / dt.strftime("%Y_%m_%d") / (dt.strftime("%Y_%m_%d_%H_%M_%S") + ".mp4")
+
+
 class MaintenanceTest(unittest.TestCase):
     def setUp(self):
         self._td = tempfile.TemporaryDirectory()
@@ -136,7 +142,7 @@ class MaintenanceTest(unittest.TestCase):
         self.assertEqual(linked, [str(self.dest)])
         self.assertEqual(self.app.index.stats()["files"], 3)
         self.assertEqual(list(self.root.rglob("*.mp4")), [])
-        old1_dst = self.dest / "客厅" / "2023-11-15" / self.old1.name
+        old1_dst = default_migrated_path(self.dest, "客厅", 1700000000)
         self.assertTrue(old1_dst.is_file())
         self.assertEqual(old1_dst.read_bytes(), b"a" * 4096)
         # 摄像头继续往原目录写的新文件，能和归档目录里的旧文件合并到同一摄像头时间轴
@@ -165,7 +171,7 @@ class MaintenanceTest(unittest.TestCase):
 
     def test_migration_conflict_blocks_execution(self):
         self.mt.update_config({"migrate": {"dest": str(self.dest)}})
-        conflict = self.dest / "客厅" / "2023-11-15" / self.old1.name
+        conflict = default_migrated_path(self.dest, "客厅", 1700000000)
         conflict.parent.mkdir(parents=True)
         conflict.write_bytes(b"existing")
         plan = self.mt.preview("migrate")
@@ -362,7 +368,7 @@ class MaintenanceTest(unittest.TestCase):
         self.wait_idle()
         self.assertEqual(self.mt.history[0]["status"], "done")
         self.assertEqual(len(self.app.status()["linked_roots"]), 1)
-        self.assertTrue((self.dest / "客厅" / "2023-11-15" / newer.name).is_file())
+        self.assertTrue(default_migrated_path(self.dest, "客厅", 1700000300).is_file())
         self.assertEqual(self.app.index.stats()["files"], 4)
         # 回滚第二次迁移只把新文件搬回活动目录，不应解除已有的归档关联
         run2 = self.mt.api_state()["migrations"][0]["id"]
@@ -405,6 +411,282 @@ class MaintenanceTest(unittest.TestCase):
         # 已压缩记录生效：再次预览不会重复处理
         self.assertEqual(self.mt.preview("compress")["summary"]["files"], 0)
         self.assertEqual(self.app.index.stats()["files"], 3)
+
+    def test_per_camera_config_preview_cleanup_and_scheduler(self):
+        # 只给「客厅」开启清理，保留 30 天；两台摄像头的配置、预览、回收站互不影响
+        st = self.mt.update_config({"cleanup": {"enabled": True, "time": "03:00", "keep_days": 30}},
+                                   camera="客厅")
+        self.assertEqual(st["camera"], "客厅")
+        self.assertTrue(self.mt.config_for("客厅")["cleanup"]["enabled"])
+        self.assertFalse(self.mt.config_for("卧室")["cleanup"]["enabled"])
+        p_living = self.mt.preview("cleanup", camera="客厅")
+        p_bed = self.mt.preview("cleanup", camera="卧室")
+        self.assertEqual(p_living["camera"], "客厅")
+        self.assertEqual(p_living["summary"]["files"], 1)
+        self.assertEqual(p_living["summary"]["bytes"], 4096)
+        self.assertEqual([i["cam"] for i in p_living["items"]], ["客厅"])
+        self.assertEqual(p_bed["summary"]["files"], 1)
+        self.assertEqual(p_bed["summary"]["bytes"], 5000)
+
+        self.mt.start_run("cleanup", p_living["id"])
+        self.wait_idle()
+        h = self.mt.history[0]
+        self.assertEqual(h["status"], "done")
+        self.assertEqual(h["camera"], "客厅")
+        self.assertFalse(self.old1.exists())
+        self.assertTrue(self.old2.exists())
+        st_living = self.mt.api_state(camera="客厅")
+        st_bed = self.mt.api_state(camera="卧室")
+        self.assertEqual(st_living["trash"]["files"], 1)
+        self.assertEqual(st_living["trash"]["camera"], "客厅")
+        self.assertEqual(st_bed["trash"]["files"], 0)
+        self.assertEqual(st_bed["history"], [])
+        batch = st_living["trash"]["batches"][0]
+        manifest = server.json.loads((self.root / server.RECYCLE_DIR / batch["id"] / "manifest.json")
+                                     .read_text("utf-8"))
+        self.assertEqual(manifest.get("camera"), "客厅")
+        # 恢复该批次后文件回到原处
+        self.mt.restore_batch(batch["id"])
+        self.wait_idle()
+        self.assertTrue(self.old1.exists())
+        self.assertEqual(self.mt.api_state(camera="客厅")["trash"]["files"], 0)
+
+        # 按摄像头配置持久化，重建 Maintenance 后仍各自独立
+        saved = server.Maintenance(self.app)
+        self.assertTrue(saved.config_for("客厅")["cleanup"]["enabled"])
+        self.assertFalse(saved.config_for("卧室")["cleanup"]["enabled"])
+        self.assertIn("客厅", saved.camera_configs)
+
+        # 定时调度：只有「客厅」到点，触发后也只清理客厅的旧录像
+        self.mt.last_scheduled = {}
+        tomorrow = datetime.now().date() + timedelta(days=1)
+        due = datetime(tomorrow.year, tomorrow.month, tomorrow.day, 3, 5).timestamp()
+        self.assertEqual(self.mt.tick(due), "cleanup")
+        self.wait_idle()
+        self.assertFalse(self.old1.exists())
+        self.assertTrue(self.old2.exists())
+        h0 = self.mt.history[0]
+        self.assertEqual(h0["camera"], "客厅")
+        self.assertFalse(h0["manual"])
+        # 同一天再次调度不会重复执行；卧室没有开启，不会被清理
+        self.assertIsNone(self.mt.tick(due + 120))
+        self.assertTrue(self.old2.exists())
+
+    @unittest.skipUnless(server.FFMPEG, "需要 ffmpeg 才能测试压缩")
+    def test_compress_estimate_encoder_choice_and_scoped_run(self):
+        video = self.root / "客厅" / "2M0S_1700000000.mp4"
+        self.old1.unlink(missing_ok=True)
+        subprocess.run([
+            server.FFMPEG, "-hide_banner", "-v", "error", "-y",
+            "-f", "lavfi", "-i", "testsrc2=size=1280x720:rate=25:duration=2",
+            "-c:v", "libx264", "-preset", "ultrafast", "-b:v", "6M",
+            "-pix_fmt", "yuv420p", str(video),
+        ], check=True)
+        past = 1700000000
+        os.utime(video, (past, past))
+        self.mt.update_config({"compress": {
+            "min_age_days": 1, "min_mb": 1, "height": 360, "crf": 30, "fps": 15,
+            "encoder": "cpu",
+        }}, camera="客厅")
+        plan = self.mt.preview("compress", camera="客厅")
+        self.assertEqual(plan["camera"], "客厅")
+        self.assertEqual(self.mt.preview("compress", camera="卧室")["summary"]["files"], 0)
+        s = plan["summary"]
+        self.assertEqual(s["files"], 1)
+        self.assertEqual(s["encoder"], "cpu")
+        self.assertIn("CPU", s["encoder_label"])
+        self.assertGreater(s["probed"], 0)
+        self.assertTrue(1 <= s["est_after_bytes"] <= s["bytes"])
+        self.assertGreater(s["est_saved_bytes"], 0)
+        self.assertGreater(s["est_saved_pct"], 0)
+        self.assertLess(s["est_after_pct"], 100)
+        it = plan["items"][0]
+        for k in ("width", "height", "vcodec", "dur", "probed", "est_after", "est_saved", "est_ratio"):
+            self.assertIn(k, it)
+        self.assertEqual((it["width"], it["height"]), (1280, 720))
+        self.assertEqual(it["vcodec"], "h264")
+
+        # 编码器选择：auto 优先可用硬件；显式选不可用硬件时回退 CPU 并给出说明
+        fake_avail = {"vaapi": (True, ""), "qsv": (False, "测试不可用"), "nvenc": (False, "测试不可用")}
+        with mock.patch.object(self.app.encoder, "availability", fake_avail):
+            self.assertEqual(self.mt._resolve_compress_encoder("auto"), ("vaapi", ""))
+            self.assertEqual(self.mt._resolve_compress_encoder("cpu"), ("cpu", ""))
+            mode, note = self.mt._resolve_compress_encoder("nvenc")
+            self.assertEqual(mode, "cpu")
+            self.assertIn("已改用 CPU", note)
+
+        # 手动执行只压缩当前摄像头，历史带 camera 与 encoder
+        self.mt.start_run("compress", plan["id"])
+        self.wait_idle()
+        h = self.mt.history[0]
+        self.assertEqual(h["status"], "done")
+        self.assertEqual(h["camera"], "客厅")
+        self.assertEqual(h["summary"]["compressed"], 1)
+        self.assertEqual(h["summary"].get("encoder"), "cpu")
+        self.assertEqual(self.mt.preview("compress", camera="客厅")["summary"]["files"], 0)
+        # 卧室的录像没有被动过
+        self.assertTrue(self.old2.exists())
+
+    def test_copy_verified_aborts_when_source_changes(self):
+        src = self.base / "src.mp4"
+        tmp = self.base / "tmp.part"
+        src.write_bytes(b"x" * 8192)
+        fired = {"done": False}
+
+        def alter(_copied):
+            if not fired["done"]:
+                fired["done"] = True
+                src.write_bytes(b"y" * 8192)
+                os.utime(src, (1700000005, 1700000005))
+
+        with self.assertRaises(RuntimeError) as cm:
+            server._copy_verified(src, tmp, on_bytes=alter)
+        self.assertIn("源文件发生变化", str(cm.exception))
+        self.assertFalse(tmp.exists())
+        self.assertEqual(src.read_bytes()[:1], b"y")
+        self.assertEqual(src.stat().st_size, 8192)
+        # 源文件稳定时能正常复制并保留 mtime
+        os.utime(src, (1700000000, 1700000000))
+        server._copy_verified(src, tmp)
+        self.assertEqual(tmp.read_bytes(), b"y" * 8192)
+        self.assertEqual(tmp.stat().st_mtime_ns, src.stat().st_mtime_ns)
+        self.assertEqual(len(server._sha256_file(src)), 64)
+
+    @unittest.skipUnless(server.FFMPEG, "需要 ffmpeg 才能测试按小时合并迁移")
+    def test_migrate_custom_templates_and_hourly_merge(self):
+        self.recent.unlink(missing_ok=True)
+        live = self.root / "客厅"
+        live.mkdir(parents=True, exist_ok=True)
+        clip1 = live / "2M0S_1700000000.mp4"
+        clip2 = live / "2M0S_1700000060.mp4"
+        for c in (clip1, clip2):
+            subprocess.run([
+                server.FFMPEG, "-hide_banner", "-v", "error", "-y",
+                "-f", "lavfi", "-i", "testsrc2=size=640x360:rate=15:duration=1.5",
+                "-c:v", "libx264", "-preset", "ultrafast", "-b:v", "2M",
+                "-pix_fmt", "yuv420p", str(c),
+            ], check=True)
+        os.utime(clip1, (1700000000, 1700000000))
+        os.utime(clip2, (1700000060, 1700000060))
+        self.app.set_root(self.root, wait=True)
+
+        # 先验证自定义目录/文件名模板（不合并）
+        self.mt.update_config({"migrate": {
+            "dest": str(self.dest), "merge": "none",
+            "dir_template": "归档/{camera}/{date_us}",
+            "name_template": "{orig}_{hour}{minute}",
+        }}, camera="客厅")
+        p1 = self.mt.preview("migrate", camera="客厅")
+        self.assertEqual(p1["camera"], "客厅")
+        self.assertEqual(p1["summary"]["files"], 2)
+        self.assertEqual(p1["summary"]["outputs"], 2)
+        self.assertEqual(p1["summary"]["merge"], "none")
+        rels = sorted(i["dest_rel"] for i in p1["items"])
+        self.assertEqual(rels, [
+            f"归档/客厅/{datetime.fromtimestamp(1700000000).strftime('%Y_%m_%d')}/2M0S_1700000000_{datetime.fromtimestamp(1700000000).strftime('%H%M')}.mp4",
+            f"归档/客厅/{datetime.fromtimestamp(1700000060).strftime('%Y_%m_%d')}/2M0S_1700000060_{datetime.fromtimestamp(1700000060).strftime('%H%M')}.mp4",
+        ])
+        # 旧版默认模板的归档文件也能继续按小时合并（按摄像头过滤，卧室只处理自己的录像）
+        self.mt.update_config({"migrate": {"dest": str(self.dest)}}, camera="卧室")
+        p_bed = self.mt.preview("migrate", camera="卧室")
+        self.assertEqual(p_bed["summary"]["files"], 1)
+        self.assertEqual([i["cam"] for i in p_bed["items"]], ["卧室"])
+
+        # 按小时合并：两个 1.5s 片段合并为一个文件，文件名按小时起点
+        self.mt.update_config({"migrate": {
+            "dest": str(self.dest), "merge": "hourly",
+            "dir_template": "{camera}/{date_us}",
+            "name_template": "{camera}_{date_us}_{time}",
+        }}, camera="客厅")
+        plan = self.mt.preview("migrate", camera="客厅")
+        s = plan["summary"]
+        self.assertEqual(s["files"], 2)
+        self.assertEqual(s["outputs"], 1)
+        self.assertEqual(s["conflicts"], 0)
+        self.assertEqual(s["merge"], "hourly")
+        dt = datetime.fromtimestamp(1700000000)
+        out = (self.dest / "客厅" / dt.strftime("%Y_%m_%d")
+               / f"客厅_{dt.strftime('%Y_%m_%d')}_{dt.strftime('%H')}_00_00.mp4")
+        exp_rel = out.relative_to(self.dest).as_posix()
+        self.assertEqual({i["dest_rel"] for i in plan["items"]}, {exp_rel})
+
+        self.mt.start_run("migrate", plan["id"])
+        self.wait_idle()
+        h = self.mt.history[0]
+        self.assertEqual(h["status"], "done", h.get("error"))
+        self.assertEqual(h["camera"], "客厅")
+        self.assertEqual(h["summary"]["outputs"], 1)
+        self.assertEqual(h["summary"]["merge"], "hourly")
+        self.assertTrue(out.is_file())
+        self.assertTrue(server.mp4_cache_valid(out))
+        self.assertFalse(clip1.exists())
+        self.assertFalse(clip2.exists())
+        self.assertTrue(self.old2.exists())  # 卧室的录像不受客厅迁移影响
+        meta = server.json.loads((out.parent / "sources.json").read_text("utf-8"))
+        self.assertEqual(len(meta), 1)
+        self.assertEqual(meta[0]["name"], out.name)
+        self.assertEqual(meta[0]["start"], 1700000000)
+        self.assertGreater(meta[0]["dur"], 2.0)
+        # 自定义文件名 + sources.json 让归档文件仍能在客厅时间轴上回放
+        segs = self.app.index.day_segments(dt.strftime("%Y-%m-%d"), camera="客厅")
+        self.assertEqual(len(segs), 1)
+        self.assertTrue(segs[0].path.endswith(out.name))
+        self.assertGreater(segs[0].dur, 2.0)
+        rec = self.mt.api_state(camera="客厅")["migrations"][0]
+        self.assertEqual(rec["camera"], "客厅")
+        self.assertTrue(rec["can_rollback"])
+        # 回滚把合并后的整段文件恢复到原目录
+        self.mt.rollback_migration(rec["id"])
+        self.wait_idle()
+        self.assertEqual(self.mt.history[0]["status"], "done")
+        self.assertTrue((live / out.name).is_file())
+        self.assertFalse(out.exists())
+        self.assertFalse((out.parent / "sources.json").exists())
+
+    @unittest.skipUnless(server.FFMPEG, "需要 ffmpeg 才能测试合并冲突防护")
+    def test_migrate_merge_aborts_if_source_changes_during_merge(self):
+        self.recent.unlink(missing_ok=True)
+        live = self.root / "客厅"
+        live.mkdir(parents=True, exist_ok=True)
+        clip1 = live / "2M0S_1700000000.mp4"
+        clip2 = live / "2M0S_1700000060.mp4"
+        for c in (clip1, clip2):
+            subprocess.run([
+                server.FFMPEG, "-hide_banner", "-v", "error", "-y",
+                "-f", "lavfi", "-i", "testsrc2=size=640x360:rate=15:duration=1",
+                "-c:v", "libx264", "-preset", "ultrafast", "-b:v", "2M",
+                "-pix_fmt", "yuv420p", str(c),
+            ], check=True)
+        os.utime(clip1, (1700000000, 1700000000))
+        os.utime(clip2, (1700000060, 1700000060))
+        self.app.set_root(self.root, wait=True)
+        self.mt.update_config({"migrate": {
+            "dest": str(self.dest), "merge": "hourly",
+            "dir_template": "{camera}/{date_us}", "name_template": "{date_us}_{time}",
+        }}, camera="客厅")
+        plan = self.mt.preview("migrate", camera="客厅")
+        self.assertEqual(plan["summary"]["outputs"], 1)
+        real = self.mt._run_ffmpeg_merge
+
+        def merge_then_touch(cmd, tmp):
+            ok = real(cmd, tmp)
+            if ok:
+                os.utime(clip2, (1700000065, 1700000065))  # 模拟合并期间源文件被追加/改写
+            return ok
+
+        with mock.patch.object(self.mt, "_run_ffmpeg_merge", side_effect=merge_then_touch):
+            self.mt.start_run("migrate", plan["id"])
+            self.wait_idle()
+        h = self.mt.history[0]
+        self.assertEqual(h["status"], "failed")
+        self.assertIn("合并期间源文件发生变化", h.get("error") or "")
+        self.assertTrue(clip1.exists())
+        self.assertTrue(clip2.exists())
+        self.assertEqual(list(self.dest.rglob("*.mp4")), [])
+        self.assertEqual(list(self.dest.rglob("*.part")), [])
+        mrec = self.mt.api_state(camera="客厅")["migrations"][0]
+        self.assertEqual(mrec["status"], "rolled_back")
+        self.assertIn("合并期间源文件发生变化", mrec.get("error") or "")
 
 
 class CameraFoldersAndRulesTest(unittest.TestCase):

@@ -43,7 +43,7 @@ from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-VERSION = "1.11.0"
+VERSION = "1.12.0"
 
 
 def base_path() -> str:
@@ -699,6 +699,7 @@ class Index:
         self.by_day: dict[str, list[Segment]] = {}
         self.durations: dict[str, float] = {}
         self.cams: list[str] = []
+        self.cam_stats: dict[str, dict] = {}
         self.skipped = 0
         self.scan_seconds = 0.0
         self.progress = 0          # 已遍历的文件数，供前端显示扫描进度
@@ -817,23 +818,41 @@ class Index:
         segs.sort(key=lambda s: s.start)
         by_day: dict[str, list[Segment]] = {}
         by_id: dict[str, Segment] = {}
+        cam_stats: dict[str, dict] = {}
         for s in segs:
             by_day.setdefault(s.day, []).append(s)
             by_id[s.sid] = s
+            ce = cam_stats.get(s.cam)
+            if ce is None:
+                ce = {"name": s.cam, "files": 0, "bytes": 0, "days": set(), "first": s.start, "last": s.start}
+                cam_stats[s.cam] = ce
+            ce["files"] += 1
+            ce["bytes"] += s.size
+            ce["days"].add(s.day)
+            ce["first"] = min(ce["first"], s.start)
+            ce["last"] = max(ce["last"], s.start)
+        for ce in cam_stats.values():
+            ce["days"] = len(ce["days"])
 
         with self.lock:
             self.segs = segs
             self.by_id = by_id
             self.by_day = by_day
             self.cams = sorted(cams)
+            self.cam_stats = cam_stats
             self.skipped = skipped
             self.scan_seconds = time.time() - t0
 
-    def day_list(self) -> list[dict]:
+    def day_list(self, camera: str | None = None) -> list[dict]:
+        cam = str(camera or "").strip()
         out = []
         with self.lock:
             for day in sorted(self.by_day, reverse=True):
                 items = self.by_day[day]
+                if cam:
+                    items = [i for i in items if i.cam == cam]
+                    if not items:
+                        continue
                 out.append({
                     "date": day,
                     "count": len(items),
@@ -842,9 +861,13 @@ class Index:
                 })
         return out
 
-    def day_segments(self, day: str) -> list[Segment]:
+    def day_segments(self, day: str, camera: str | None = None) -> list[Segment]:
+        cam = str(camera or "").strip()
         with self.lock:
-            return list(self.by_day.get(day, []))
+            items = list(self.by_day.get(day, []))
+        if cam:
+            items = [s for s in items if s.cam == cam]
+        return items
 
     def get(self, sid: str) -> Segment | None:
         with self.lock:
@@ -852,11 +875,20 @@ class Index:
 
     def stats(self) -> dict:
         with self.lock:
+            cam_list = []
+            for name in self.cams:
+                ce = self.cam_stats.get(name)
+                if ce:
+                    cam_list.append({
+                        "name": name, "files": ce["files"], "bytes": ce["bytes"],
+                        "days": ce["days"], "first": ce["first"], "last": ce["last"],
+                    })
             return {
                 "files": len(self.segs),
                 "bytes": sum(s.size for s in self.segs),
                 "days": len(self.by_day),
                 "cameras": self.cams,
+                "camera_stats": cam_list,
                 "skipped": self.skipped,
                 "scan_seconds": round(self.scan_seconds, 2),
                 "progress": self.progress,
@@ -1669,11 +1701,27 @@ MT_TASK_LABELS = {"compress": "压缩", "cleanup": "清理", "migrate": "迁移"
                   "restore": "恢复", "rollback_migration": "回滚迁移"}
 DEFAULT_MAINT_CONFIG = {
     "compress": {"enabled": False, "time": "02:00", "min_age_days": 3,
-                 "height": 480, "crf": 28, "fps": 15, "min_mb": 10},
+                 "height": 480, "crf": 28, "fps": 15, "min_mb": 10,
+                 "encoder": "auto"},
     "cleanup": {"enabled": False, "time": "03:00", "keep_days": 30, "trash_days": 7,
                 "mode": "recycle", "max_gb": 0, "trash_max_gb": 0},
-    "migrate": {"enabled": False, "time": "04:00", "dest": ""},
+    "migrate": {"enabled": False, "time": "04:00", "dest": "",
+                "dir_template": "{camera}/{date_us}",
+                "name_template": "{date_us}_{time}",
+                "merge": "none"},
 }
+MT_TEMPLATE_TOKENS = {
+    "camera": "摄像头名称",
+    "date": "YYYY-MM-DD",
+    "date_us": "YYYY_MM_DD",
+    "time": "HH_MM_SS",
+    "hour": "HH",
+    "minute": "MM",
+    "second": "SS",
+    "orig": "原文件名（不含扩展名）",
+    "start": "起始 Unix 时间戳",
+}
+_MT_TPL_RE = re.compile(r"\{([a-zA-Z_][a-zA-Z0-9_]*)\}")
 HHMM_RE = re.compile(r"^([01]\d|2[0-3]):[0-5]\d$")
 BATCH_ID_RE = re.compile(r"^[0-9A-Za-z_-]{4,64}$")
 
@@ -1692,6 +1740,118 @@ def _atomic_json(path: Path, data) -> None:
 def _safe_segment(text: str, fallback: str = "camera") -> str:
     s = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", str(text or "")).strip(" .")
     return (s[:80] or fallback)
+
+
+def _validate_mt_template(text, is_dir: bool, label: str) -> str:
+    s = str(text or "").strip()
+    if not s:
+        raise ValueError(f"{label}不能为空")
+    if len(s) > 200:
+        raise ValueError(f"{label}过长")
+    unknown = sorted(set(_MT_TPL_RE.findall(s)) - set(MT_TEMPLATE_TOKENS))
+    if unknown:
+        raise ValueError(f"{label}包含不支持的变量：{'、'.join('{' + k + '}' for k in unknown)}")
+    rest = _MT_TPL_RE.sub("", s)
+    if "{" in rest or "}" in rest:
+        raise ValueError(f"{label}花括号格式不正确")
+    if is_dir:
+        if s.startswith(("/", "\\")) or re.match(r"^[A-Za-z]:", s):
+            raise ValueError(f"{label}必须是目标目录下的相对路径")
+        parts = re.split(r"[\\/]+", s)
+        if any(p in ("", ".", "..") for p in parts):
+            raise ValueError(f"{label}不能包含空目录名、. 或 ..")
+    else:
+        if any(ch in s for ch in r'/\:*?"<>|') or s in (".", ".."):
+            raise ValueError(f"{label}不能包含路径分隔符或 : * ? \" < > |")
+        if s.endswith(".mp4"):
+            s = s[:-4].rstrip(" .")
+            if not s:
+                raise ValueError(f"{label}不能为空")
+    return s
+
+
+def _migrate_ctx(camera: str, start_ts: int, orig_name: str, merged_hour: bool = False) -> dict:
+    dt = datetime.fromtimestamp(int(start_ts))
+    if merged_hour:
+        dt = dt.replace(minute=0, second=0, microsecond=0)
+    stem = Path(str(orig_name or "clip")).stem
+    return {
+        "camera": _safe_segment(camera),
+        "date": dt.strftime("%Y-%m-%d"),
+        "date_us": dt.strftime("%Y_%m_%d"),
+        "time": dt.strftime("%H_%M_%S"),
+        "hour": dt.strftime("%H"),
+        "minute": dt.strftime("%M"),
+        "second": dt.strftime("%S"),
+        "orig": _safe_segment(stem, "clip"),
+        "start": str(int(start_ts)),
+    }
+
+
+def _render_mt_template(text: str, ctx: dict) -> str:
+    return _MT_TPL_RE.sub(lambda m: str(ctx.get(m.group(1), "")), str(text or ""))
+
+
+def _render_migrate_paths(dest: Path, dir_template: str, name_template: str,
+                          ctx: dict) -> tuple[Path, str]:
+    """把自定义模板渲染成 (绝对目标路径, 相对目标目录的 POSIX 路径)。"""
+    dir_raw = _render_mt_template(dir_template, ctx)
+    dir_parts = [_safe_segment(p, "folder") for p in re.split(r"[\\/]+", dir_raw) if p]
+    if not dir_parts or any(p in (".", "..") for p in dir_parts):
+        raise ValueError("迁移目录模板渲染结果无效")
+    name_raw = _render_mt_template(name_template, ctx).strip(" .")
+    name_clean = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", name_raw).strip(" .")
+    if not name_clean:
+        raise ValueError("迁移文件名模板渲染结果为空")
+    if name_clean.lower().endswith(".mp4"):
+        name_clean = name_clean[:-4].rstrip(" .")
+    if not name_clean:
+        raise ValueError("迁移文件名模板渲染结果为空")
+    filename = name_clean + ".mp4"
+    out_dir = dest.joinpath(*dir_parts)
+    dst = out_dir / filename
+    if not _path_under(dst, dest) or os.path.normcase(os.path.abspath(str(dst))) == \
+            os.path.normcase(os.path.abspath(str(dest))):
+        raise ValueError("迁移目标路径越界")
+    rel = "/".join(dir_parts + [filename])
+    return dst, rel
+
+
+def _write_sources_meta(dirpath: Path, entries: list[dict], remove: list[str] | None = None) -> None:
+    """在目标目录的 sources.json 中登记起始时间与时长，让自定义文件名也能按正确时间轴回放。"""
+    path = Path(dirpath) / "sources.json"
+    data = []
+    if path.is_file():
+        try:
+            raw = json.loads(path.read_text("utf-8"))
+            if isinstance(raw, list):
+                data = [x for x in raw if isinstance(x, dict) and x.get("name")]
+        except (OSError, ValueError):
+            data = []
+    by_name = {str(x.get("name")): dict(x) for x in data}
+    for name in (remove or []):
+        by_name.pop(name, None)
+    for ent in entries:
+        try:
+            by_name[str(ent["name"])] = {
+                "name": str(ent["name"]),
+                "start": int(ent["start"]),
+                "dur": round(float(ent.get("dur") or 60.0), 3),
+            }
+        except (KeyError, TypeError, ValueError):
+            continue
+    out = sorted(by_name.values(), key=lambda x: (int(x.get("start") or 0), str(x.get("name"))))
+    if not out:
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        _atomic_json(path, out)
+    except OSError:
+        pass
 
 
 def _sha256_file(path: Path, cancel_event=None) -> str:
@@ -1741,6 +1901,11 @@ def _copy_verified(src: Path, tmp: Path, cancel_event=None, on_bytes=None) -> No
                 h2.update(chunk)
         if h2.hexdigest() != h.hexdigest():
             raise RuntimeError("复制校验失败（SHA-256 不一致）")
+        # 极端情况加固：复制期间源文件被摄像头继续写入、被压缩或其他程序改写时，
+        # 即使临时文件本身校验一致，也不能当作稳定副本使用。
+        st_after = os.stat(src)
+        if st_after.st_size != st.st_size or st_after.st_mtime_ns != st.st_mtime_ns:
+            raise RuntimeError("复制期间源文件发生变化（可能仍在写入或被修改），已中止")
         os.utime(tmp, ns=(st.st_atime_ns, st.st_mtime_ns))
     except BaseException:
         try:
@@ -1771,9 +1936,11 @@ class Maintenance:
         self._thread: threading.Thread | None = None
         self._stop = threading.Event()
         self.config = {k: dict(v) for k, v in DEFAULT_MAINT_CONFIG.items()}
+        self.camera_configs: dict[str, dict] = {}
         self.history: list[dict] = []
-        self.last_scheduled: dict[str, str] = {}
+        self.last_scheduled: dict = {}
         self.compressed: dict[str, dict] = {}
+        self._probe_cache: dict[str, dict] = {}
         self._load()
 
     # -- 持久化 -----------------------------------------------------------
@@ -1791,6 +1958,17 @@ class Maintenance:
             self.config = self._norm_config(data.get("config") or {}, base=None)
         except ValueError:
             self.config = {k: dict(v) for k, v in DEFAULT_MAINT_CONFIG.items()}
+        self.camera_configs = {}
+        raw_cc = data.get("camera_configs")
+        if isinstance(raw_cc, dict):
+            for cam, ccfg in raw_cc.items():
+                if not str(cam or "").strip() or not isinstance(ccfg, dict):
+                    continue
+                try:
+                    # 校验/补全每台摄像头自己的配置；单台配置损坏时跳过，不影响其它摄像头
+                    self.camera_configs[str(cam)] = self._norm_config(ccfg, base=ccfg)
+                except ValueError:
+                    continue
         hist = data.get("history")
         self.history = [h for h in hist if isinstance(h, dict)][:50] if isinstance(hist, list) else []
         ls = data.get("last_scheduled")
@@ -1802,6 +1980,7 @@ class Maintenance:
         with self.lock:
             payload = {
                 "config": self.config,
+                "camera_configs": self.camera_configs,
                 "history": self.history[:50],
                 "last_scheduled": self.last_scheduled,
                 "compressed": self.compressed,
@@ -1864,6 +2043,15 @@ class Maintenance:
         c["crf"] = self._int_range(c["crf"], 18, 35, "CRF")
         c["fps"] = self._int_range(c["fps"], 5, 30, "帧率")
         c["min_mb"] = self._int_range(c["min_mb"], 0, 10240, "最小文件体积")
+        enc = str(c.get("encoder") or "auto").strip().lower()
+        if enc not in ENCODER_MODES:
+            raise ValueError("压缩编码器不受支持")
+        if enc in ENCODER_HW_ORDER:
+            avail, detail = getattr(self.app.encoder, "availability", {}).get(enc, (False, ""))
+            if not avail:
+                label = ENCODER_LABELS.get(enc, enc)
+                raise ValueError(f"压缩编码器「{label}」当前不可用：{detail or '未检测到可用硬件'}")
+        c["encoder"] = enc
 
         cl = merged["cleanup"]
         if not isinstance(cl["enabled"], bool):
@@ -1885,6 +2073,16 @@ class Maintenance:
         if not HHMM_RE.match(str(m["time"])):
             raise ValueError("迁移时间需为 HH:MM")
         m["time"] = str(m["time"])
+        m["dir_template"] = _validate_mt_template(
+            m.get("dir_template") or DEFAULT_MAINT_CONFIG["migrate"]["dir_template"],
+            True, "迁移目录模板")
+        m["name_template"] = _validate_mt_template(
+            m.get("name_template") or DEFAULT_MAINT_CONFIG["migrate"]["name_template"],
+            False, "迁移文件名模板")
+        merge = str(m.get("merge") or "none").strip().lower()
+        if merge not in ("none", "hourly"):
+            raise ValueError("迁移合并方式需为 none（不合并）或 hourly（按小时合并）")
+        m["merge"] = merge
         dest_raw = str(m.get("dest") or "").strip()
         if dest_raw:
             dest = Path(os.path.normpath(os.path.expanduser(dest_raw)))
@@ -1907,14 +2105,52 @@ class Maintenance:
             m["dest"] = ""
         return merged
 
-    def update_config(self, patch) -> dict:
+    def _copy_cfg(self, cfg: dict) -> dict:
+        return {k: dict(v) for k, v in cfg.items()}
+
+    def config_for(self, camera: str | None = None) -> dict:
+        """指定摄像头的配置；不传 camera 时返回旧版全局配置（兼容旧调用与测试）。"""
+        cam = str(camera or "").strip()
+        if not cam:
+            return self._copy_cfg(self.config)
         with self.lock:
-            old = {k: dict(v) for k, v in self.config.items()}
-            new = self._norm_config(patch)
+            if cam in self.camera_configs:
+                return self._copy_cfg(self.camera_configs[cam])
+            # 首次为某台摄像头保存设置时，以当前全局配置作为初始值
+            return self._copy_cfg(self.config)
+
+    def _camera_names(self) -> list[str]:
+        names: list[str] = []
+        try:
+            for c in self.app.index.stats().get("cameras") or []:
+                if c and c not in names:
+                    names.append(c)
+        except Exception:
+            pass
+        for c in self.camera_configs:
+            if c and c not in names:
+                names.append(c)
+        return names
+
+    def update_config(self, patch, camera: str | None = None) -> dict:
+        cam = str(camera or "").strip()
+        with self.lock:
+            if cam:
+                old = self._copy_cfg(self.camera_configs.get(cam) or self.config)
+            else:
+                old = self._copy_cfg(self.config)
+            new = self._norm_config(patch, base=old)
             # 开启一个当天已过设定时间的任务时，从明天开始执行；
             # 避免用户刚打开开关就被“当天补跑”逻辑立刻执行。
             info = local_now_info()
             today, hhmm = info["date"], info["time"]
+            if cam:
+                sched = self.last_scheduled.get(cam)
+                if not isinstance(sched, dict):
+                    sched = {}
+                    self.last_scheduled[cam] = sched
+            else:
+                sched = self.last_scheduled
             for task in MT_TASKS:
                 if not new[task].get("enabled"):
                     continue
@@ -1922,10 +2158,13 @@ class Maintenance:
                 enabled_now = not o.get("enabled")
                 time_changed = str(o.get("time", "")) != str(n.get("time", ""))
                 if (enabled_now or time_changed) and hhmm >= str(n.get("time", "00:00")):
-                    self.last_scheduled[task] = today
-            self.config = new
+                    sched[task] = today
+            if cam:
+                self.camera_configs[cam] = new
+            else:
+                self.config = new
             self._save()
-        return self.api_state()
+        return self.api_state(camera=cam or None)
 
     # -- 后台调度 ---------------------------------------------------------
     def start_scheduler(self) -> None:
@@ -1947,7 +2186,12 @@ class Maintenance:
                 pass
 
     def tick(self, now: float | None = None) -> str | None:
-        """检查是否有到点的定时任务；返回本次启动的任务名（测试用）。"""
+        """检查是否有到点的定时任务；返回本次启动的任务名（测试用）。
+
+        新版本：压缩 / 清理 / 迁移按摄像头各自独立调度，每次只启动一个任务，
+        其它到点摄像头会在后续调度周期依次执行。未保存过按摄像头配置时保留
+        旧版全局调度行为（兼容旧配置与单元测试）。
+        """
         now = time.time() if now is None else float(now)
         dt = datetime.fromtimestamp(now)
         today = dt.strftime("%Y-%m-%d")
@@ -1956,6 +2200,45 @@ class Maintenance:
             if self.running is not None or self.app.scanning:
                 return None
         if not self.app.root_allowed():
+            return None
+        if self.camera_configs:
+            for cam in self._camera_names():
+                for task in MT_TASKS:
+                    with self.lock:
+                        scoped = self._copy_cfg(self.camera_configs.get(cam) or self.config)
+                        cfg = dict(scoped[task])
+                        if not cfg.get("enabled"):
+                            continue
+                        sched = self.last_scheduled.get(cam)
+                        if isinstance(sched, dict) and sched.get(task) == today:
+                            continue
+                        if hhmm < cfg.get("time", "00:00"):
+                            continue
+                    try:
+                        plan = self._build_plan(task, scheduled=True, camera=cam, cfg=scoped)
+                    except Exception as exc:
+                        with self.lock:
+                            self.last_scheduled.setdefault(cam, {})[task] = today
+                            self._add_history(task, False, time.time(), "failed", {}, str(exc), camera=cam)
+                            self._save()
+                        continue
+                    trash_sel = (plan.get("summary") or {}).get("trash_purge") or {}
+                    has_work = bool(plan["items"]) or (task == "cleanup" and trash_sel.get("batches", 0) > 0)
+                    if not has_work:
+                        with self.lock:
+                            self.last_scheduled.setdefault(cam, {})[task] = today
+                            self._save()
+                        if task == "cleanup":
+                            self.purge_expired_trash(camera=cam)
+                        continue
+                    with self.lock:
+                        self.last_scheduled.setdefault(cam, {})[task] = today
+                        self._save()
+                    try:
+                        self._launch(task, plan, manual=False)
+                        return task
+                    except RuntimeError:
+                        return None
             return None
         for task in MT_TASKS:
             with self.lock:
@@ -2006,22 +2289,139 @@ class Maintenance:
         with idx.lock:
             return list(idx.segs)
 
-    def _build_plan(self, task: str, scheduled: bool = False) -> dict:
+    # -- 压缩预估 ---------------------------------------------------------
+    def _probe_video_info(self, path: str) -> dict:
+        try:
+            st = os.stat(path)
+            ck = f"{os.path.abspath(path)}|{st.st_size}|{st.st_mtime_ns}"
+        except OSError:
+            ck = f"{os.path.abspath(path)}|0|0"
+        cached = self._probe_cache.get(ck)
+        if cached is not None:
+            return cached
+        info = {"width": 0, "height": 0, "vcodec": "", "duration": 0.0, "fps": 0.0}
+        if FFPROBE:
+            try:
+                r = subprocess.run(
+                    [FFPROBE, "-v", "error", "-select_streams", "v:0",
+                     "-show_entries", "stream=width,height,codec_name,avg_frame_rate:format=duration",
+                     "-of", "json", str(path)],
+                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                    creationflags=CREATE_NO_WINDOW, timeout=6,
+                )
+                if r.returncode == 0:
+                    data = json.loads((r.stdout or b"{}").decode("utf-8", "ignore"))
+                    streams = data.get("streams") or []
+                    stream = streams[0] if streams else {}
+                    fmt = data.get("format") or {}
+                    try:
+                        info["width"] = int(stream.get("width") or 0)
+                        info["height"] = int(stream.get("height") or 0)
+                    except (TypeError, ValueError):
+                        pass
+                    info["vcodec"] = str(stream.get("codec_name") or "")
+                    try:
+                        info["duration"] = float(fmt.get("duration") or 0)
+                    except (TypeError, ValueError):
+                        pass
+                    rate = str(stream.get("avg_frame_rate") or "0/1")
+                    try:
+                        a, b = rate.split("/")
+                        if float(b):
+                            info["fps"] = round(float(a) / float(b), 2)
+                    except (ValueError, ZeroDivisionError):
+                        pass
+            except (OSError, subprocess.SubprocessError, ValueError):
+                pass
+        self._probe_cache[ck] = info
+        if len(self._probe_cache) > 4000:
+            self._probe_cache.pop(next(iter(self._probe_cache)))
+        return info
+
+    def _resolve_compress_encoder(self, choice: str) -> tuple[str, str]:
+        choice = str(choice or "auto").strip().lower()
+        enc = getattr(self.app, "encoder", None)
+        if enc is None:
+            return "cpu", ""
+        avail = getattr(enc, "availability", {}) or {}
+        if choice == "auto":
+            for m in ENCODER_HW_ORDER:
+                if avail.get(m, (False, ""))[0]:
+                    return m, ""
+            return "cpu", ""
+        if choice == "cpu":
+            return "cpu", ""
+        ok, detail = avail.get(choice, (False, ""))
+        if ok:
+            return choice, ""
+        return "cpu", f"{ENCODER_LABELS.get(choice, choice)}不可用（{detail or '未检测到可用硬件'}），已改用 CPU"
+
+    def _estimate_compress(self, item: dict, cfg: dict, mode: str, do_probe: bool) -> None:
+        size = int(item.get("size") or 0)
+        dur = float(item.get("dur") or 60.0)
+        if do_probe:
+            info = self._probe_video_info(item["path"])
+            if info.get("duration", 0) > 0:
+                dur = float(info["duration"])
+            item["width"] = int(info.get("width") or 0)
+            item["height"] = int(info.get("height") or 0)
+            item["vcodec"] = str(info.get("vcodec") or "")
+            item["probed"] = bool(item["width"] and item["height"])
+            if info.get("fps", 0) > 0:
+                item["src_fps"] = float(info["fps"])
+        else:
+            item.setdefault("width", 0)
+            item.setdefault("height", 0)
+            item.setdefault("vcodec", "")
+            item["probed"] = bool(item.get("probed"))
+        dur = max(1.0, dur)
+        item["dur"] = round(dur, 1)
+        src_w = int(item.get("width") or 2304)
+        src_h = int(item.get("height") or 1296)
+        target_h = min(int(cfg["height"]), src_h)
+        aspect = (src_w / src_h) if src_h else (16 / 9)
+        target_w = max(2, int(round(target_h * aspect / 2.0)) * 2)
+        fps = int(cfg["fps"])
+        if item.get("src_fps"):
+            fps = max(1, min(fps, int(round(item["src_fps"]))))
+        crf = int(cfg["crf"])
+        # 经验码率模型：x264 veryfast 下 480p15 / CRF28 约 0.06 bpp（含 64k 音频按 1.0 倍计）
+        bpp = 0.06 * (2.0 ** ((28 - crf) / 6.0))
+        factor = {"cpu": 1.0, "auto": 1.0, "vaapi": 1.05, "qsv": 1.03, "nvenc": 1.02}.get(mode, 1.0)
+        video_kbps = target_w * target_h * fps * bpp * factor / 1000.0
+        target_bytes = int((video_kbps + 64.0) * 1000.0 * dur / 8.0)
+        if target_bytes >= size:
+            after = size
+        else:
+            after = max(1024, target_bytes)
+        saved = max(0, size - after)
+        item["est_after"] = int(after)
+        item["est_saved"] = int(saved)
+        item["est_ratio"] = round((saved / size) * 100.0, 1) if size else 0.0
+
+    def _build_plan(self, task: str, scheduled: bool = False,
+                    camera: str | None = None, cfg: dict | None = None) -> dict:
         if task not in MT_TASKS:
             raise ValueError("未知的维护任务")
         self._ensure_idle()
         root = self.app.root
         if not root or not self.app.root_allowed():
             raise ValueError("还没有选择可用的录像目录")
-        cfg = dict(self.config[task])
+        cam = str(camera or "").strip()
+        scoped = self._copy_cfg(cfg) if cfg is not None else self.config_for(cam or None)
+        tcfg = dict(scoped[task])
         now = int(time.time())
         segs = self._snapshot_segments()
+        if cam:
+            segs = [s for s in segs if s.cam == cam]
         items: list[dict] = []
         summary: dict = {}
+        groups: list[dict] = []
 
         if task == "compress":
-            cutoff = now - int(cfg["min_age_days"]) * 86400
-            min_bytes = int(cfg["min_mb"]) * 1024 * 1024
+            mode, enc_note = self._resolve_compress_encoder(tcfg.get("encoder", "auto"))
+            cutoff = now - int(tcfg["min_age_days"]) * 86400
+            min_bytes = int(tcfg["min_mb"]) * 1024 * 1024
             active_cutoff = now - 120
             for seg in segs:
                 try:
@@ -2040,20 +2440,35 @@ class Maintenance:
                     "path": seg.path, "rel": seg.sub, "sid": seg.sid,
                     "name": os.path.basename(seg.path), "cam": seg.cam, "day": seg.day,
                     "time": seg.rel, "start": seg.start, "size": st.st_size,
+                    "dur": round(float(seg.dur or 60.0), 1),
                     "mtime_ns": st.st_mtime_ns, "scan_root": seg.root or str(root),
                 })
             items.sort(key=lambda x: x["start"])
+            for i, it in enumerate(items):
+                self._estimate_compress(it, tcfg, mode, do_probe=(i < 80))
             total = sum(i["size"] for i in items)
+            est_after = sum(int(i.get("est_after") or 0) for i in items)
+            est_saved = max(0, total - est_after)
+            probed = sum(1 for i in items if i.get("probed"))
             summary = {
                 "files": len(items), "bytes": total, "conflicts": 0,
-                "min_age_days": cfg["min_age_days"], "min_mb": cfg["min_mb"],
-                "height": cfg["height"], "crf": cfg["crf"], "fps": cfg["fps"],
+                "min_age_days": tcfg["min_age_days"], "min_mb": tcfg["min_mb"],
+                "height": tcfg["height"], "crf": tcfg["crf"], "fps": tcfg["fps"],
+                "encoder": mode, "encoder_requested": tcfg.get("encoder", "auto"),
+                "encoder_label": ENCODER_LABELS.get(mode, mode),
+                "encoder_note": enc_note,
+                "probed": probed,
+                "est_after_bytes": est_after, "est_saved_bytes": est_saved,
+                "est_saved_pct": round((est_saved / total) * 100.0, 1) if total else 0.0,
+                "est_after_pct": round((est_after / total) * 100.0, 1) if total else 0.0,
+                "camera": cam,
+                "note": "预计值为按目标分辨率 / 帧率 / CRF 与源文件大小估算，实际以转码结果为准；探测不到视频信息的文件按 2304×1296 估算。",
             }
 
         elif task == "cleanup":
-            cutoff = now - int(cfg["keep_days"]) * 86400
+            cutoff = now - int(tcfg["keep_days"]) * 86400
             active_cutoff = now - 120
-            limit_bytes = int(round(float(cfg.get("max_gb") or 0) * 1024 ** 3))
+            limit_bytes = int(round(float(tcfg.get("max_gb") or 0) * 1024 ** 3))
             pool: list[dict] = []
             total_lib = 0
             for seg in segs:
@@ -2093,8 +2508,8 @@ class Maintenance:
             for i in selected:
                 i.pop("age_hit", None)
             items = selected
-            # 仅用于手动预览提示：统计尚未压缩且符合压缩条件的大文件，定时执行不会提醒
-            ccfg = self.config["compress"]
+            # 仅用于手动预览提示：统计当前摄像头/范围内尚未压缩且符合压缩条件的大文件，定时执行不会提醒
+            ccfg = scoped["compress"]
             c_cutoff = now - int(ccfg["min_age_days"]) * 86400
             c_min = int(ccfg["min_mb"]) * 1024 * 1024
             hint_files = hint_bytes = 0
@@ -2114,30 +2529,31 @@ class Maintenance:
                 hint_files += 1
                 hint_bytes += st.st_size
             total = sum(i["size"] for i in selected)
-            trash_days = int(cfg["trash_days"])
-            trash_max_gb = float(cfg.get("trash_max_gb") or 0)
-            trash_sel = self._select_trash_purge(root, trash_days, trash_max_gb)
+            trash_days = int(tcfg["trash_days"])
+            trash_max_gb = float(tcfg.get("trash_max_gb") or 0)
+            trash_sel = self._select_trash_purge(root, trash_days, trash_max_gb, camera=cam or None)
             summary = {
                 "files": len(selected), "bytes": total, "conflicts": 0,
-                "keep_days": cfg["keep_days"], "trash_days": trash_days,
+                "keep_days": tcfg["keep_days"], "trash_days": trash_days,
                 "trash_max_gb": trash_max_gb,
                 "trash_purge": {
                     "batches": len(trash_sel),
                     "files": sum(int(b.get("files") or 0) for b in trash_sel),
                     "bytes": sum(int(b.get("bytes") or 0) for b in trash_sel),
                 },
-                "cutoff": cutoff, "mode": cfg.get("mode", "recycle"),
-                "max_gb": float(cfg.get("max_gb") or 0),
+                "cutoff": cutoff, "mode": tcfg.get("mode", "recycle"),
+                "max_gb": float(tcfg.get("max_gb") or 0),
                 "total_bytes": total_lib, "remaining_bytes": remaining_bytes,
                 "age_files": sum(1 for i in selected if i["start"] <= cutoff),
                 "size_files": size_files,
                 "scheduled": bool(scheduled),
                 "compress_hint": {"files": hint_files, "bytes": hint_bytes},
                 "recycle": str(root / RECYCLE_DIR),
+                "camera": cam,
             }
 
         else:  # migrate
-            dest_raw = str(cfg.get("dest") or "").strip()
+            dest_raw = str(tcfg.get("dest") or "").strip()
             if not dest_raw:
                 raise ValueError("请先选择迁移目标目录")
             dest = Path(os.path.normpath(os.path.expanduser(dest_raw)))
@@ -2158,9 +2574,15 @@ class Maintenance:
                         raise ValueError("目标目录与已关联的录像目录互相嵌套，不能迁移")
                 except (KeyError, TypeError):
                     continue
+            merge = str(tcfg.get("merge") or "none").lower()
+            if merge == "hourly" and not FFMPEG:
+                raise ValueError("未找到 ffmpeg，无法按小时合并迁移")
+            dir_tpl = tcfg["dir_template"]
+            name_tpl = tcfg["name_template"]
             active_cutoff = now - 120
             skipped_recent = 0
             root_key = os.path.normcase(os.path.abspath(str(root)))
+            raw_items: list[dict] = []
             for seg in segs:
                 # 只迁移主（活动）目录里的文件；已关联的归档目录不再重复迁移
                 if os.path.normcase(os.path.abspath(seg.root or "")) != root_key:
@@ -2174,31 +2596,77 @@ class Maintenance:
                 if st.st_mtime > active_cutoff:
                     skipped_recent += 1
                     continue
-                cam = _safe_segment(seg.cam)
-                dst = dest / cam / seg.day / os.path.basename(seg.path)
-                items.append({
+                item = {
                     "path": seg.path, "rel": seg.sub, "sid": seg.sid,
                     "name": os.path.basename(seg.path), "cam": seg.cam, "day": seg.day,
                     "time": seg.rel, "start": seg.start, "size": st.st_size,
+                    "dur": round(float(seg.dur or 60.0), 1),
                     "mtime_ns": st.st_mtime_ns, "scan_root": seg.root or str(root),
-                    "dest": str(dst), "dest_rel": f"{cam}/{seg.day}/{os.path.basename(seg.path)}",
-                    "conflict": dst.exists(),
-                })
+                }
+                if merge == "hourly":
+                    dt = datetime.fromtimestamp(seg.start)
+                    item["_gkey"] = (seg.cam, dt.strftime("%Y-%m-%d"), dt.hour)
+                else:
+                    item["_gkey"] = ("single", seg.sid)
+                raw_items.append(item)
+            raw_items.sort(key=lambda x: (x["start"], x["path"]))
+            gmap: dict = {}
+            group_list: list[dict] = []
+            for it in raw_items:
+                gk = it["_gkey"]
+                g = gmap.get(gk)
+                if g is None:
+                    g = {"id": uuid.uuid4().hex[:10], "cam": it["cam"], "day": it["day"],
+                         "start": it["start"], "first_name": it["name"], "sources": [],
+                         "size": 0, "dur": 0.0}
+                    if merge == "hourly":
+                        g["hour"] = int(it["_gkey"][2])
+                    gmap[gk] = g
+                    group_list.append(g)
+                g["sources"].append(it)
+                g["size"] += it["size"]
+                g["dur"] += float(it.get("dur") or 60.0)
+            used_dest: dict[str, dict] = {}
+            for g in group_list:
+                ctx = _migrate_ctx(g["cam"], g["start"], g["first_name"], merged_hour=(merge == "hourly"))
+                dst, rel = _render_migrate_paths(dest, dir_tpl, name_tpl, ctx)
+                g["dest"] = str(dst)
+                g["dest_rel"] = rel
+                g["conflict"] = dst.exists()
+                prev = used_dest.get(rel.lower())
+                if prev is not None:
+                    g["conflict"] = True
+                    prev["conflict"] = True
+                else:
+                    used_dest[rel.lower()] = g
+                g["count"] = len(g["sources"])
+                g["dur"] = round(g["dur"], 1)
+                for it in g["sources"]:
+                    it["dest"] = g["dest"]
+                    it["dest_rel"] = g["dest_rel"]
+                    it["conflict"] = g["conflict"]
+                    it["group_id"] = g["id"]
+                    it.pop("_gkey", None)
+                groups.append(g)
+            items = raw_items
             items.sort(key=lambda x: (x["cam"], x["day"], x["name"]))
-            conflicts = sum(1 for i in items if i["conflict"])
+            conflicts = sum(1 for g in group_list if g["conflict"])
             total = sum(i["size"] for i in items)
             summary = {
                 "files": len(items), "bytes": total, "conflicts": conflicts,
+                "outputs": len(group_list),
                 "dest": str(dest), "source": str(root),
-                "layout": "<摄像头>/<日期>/<原文件名>",
-                "skipped_recent": skipped_recent,
+                "dir_template": dir_tpl, "name_template": name_tpl,
+                "layout": f"{dir_tpl}/{name_tpl}.mp4",
+                "merge": merge, "skipped_recent": skipped_recent,
+                "camera": cam,
             }
 
         return {
             "id": uuid.uuid4().hex[:12], "task": task, "created": now,
             "expires": now + self.PLAN_TTL, "root": str(root),
-            "params": cfg, "summary": summary, "items": items,
-            "scheduled": scheduled,
+            "camera": cam, "params": tcfg, "summary": summary, "items": items,
+            "groups": groups, "scheduled": scheduled,
         }
 
     @staticmethod
@@ -2211,6 +2679,10 @@ class Maintenance:
         if "dest_rel" in it:
             out["dest_rel"] = it["dest_rel"]
             out["conflict"] = bool(it.get("conflict"))
+        if "est_after" in it:
+            for k in ("dur", "width", "height", "vcodec", "probed",
+                      "est_after", "est_saved", "est_ratio"):
+                out[k] = it.get(k)
         return out
 
     def _public_plan(self, plan: dict) -> dict:
@@ -2218,12 +2690,13 @@ class Maintenance:
         public_items = [self._public_item(i) for i in items[:200]]
         return {
             "id": plan["id"], "task": plan["task"], "created": plan["created"],
-            "expires": plan["expires"], "summary": plan["summary"],
+            "expires": plan["expires"], "camera": plan.get("camera", ""),
+            "summary": plan["summary"],
             "items": public_items, "truncated": max(0, len(items) - len(public_items)),
         }
 
-    def preview(self, task: str) -> dict:
-        plan = self._build_plan(task)
+    def preview(self, task: str, camera: str | None = None) -> dict:
+        plan = self._build_plan(task, camera=camera)
         with self.lock:
             now = time.time()
             self._plans = {k: v for k, v in self._plans.items() if v.get("expires", 0) > now}
@@ -2250,17 +2723,23 @@ class Maintenance:
     # -- 任务启动与历史 ---------------------------------------------------
     def _launch(self, task: str, plan: dict | None, manual: bool,
                 consume_plan: bool = False, runner=None,
-                total: int = 0, bytes_total: int = 0) -> dict:
+                total: int = 0, bytes_total: int = 0, camera: str = "") -> dict:
         with self.lock:
             if self.running is not None:
                 raise RuntimeError("已有维护任务正在执行，请稍候")
         if self.app.scanning:
             raise RuntimeError("正在扫描录像目录，请稍候")
         if plan is not None:
-            total = len(plan.get("items") or [])
+            total = int((plan.get("summary") or {}).get("outputs") or 0) \
+                if plan.get("task") == "migrate" and plan.get("groups") else len(plan.get("items") or [])
+            if not total:
+                total = len(plan.get("items") or [])
             bytes_total = sum(int(i.get("size") or 0) for i in (plan.get("items") or []))
+        cam = str((plan or {}).get("camera") or camera or "")
+        job_camera = cam
         job = {
             "id": uuid.uuid4().hex[:12], "task": task, "manual": bool(manual),
+            "camera": job_camera,
             "phase": "running", "started": int(time.time()),
             "done": 0, "total": int(total), "bytes_done": 0, "bytes_total": int(bytes_total),
             "current": "", "saved_bytes": 0, "error": "", "cancel_requested": False,
@@ -2290,6 +2769,7 @@ class Maintenance:
             finally:
                 ended = {
                     "id": job["id"], "task": task, "manual": bool(manual),
+                    "camera": job.get("camera", ""),
                     "started": job["started"], "finished": int(time.time()),
                     "status": status, "summary": summary, "error": error,
                     "files": summary.get("files", job.get("done", 0)) if isinstance(summary, dict) else 0,
@@ -2318,9 +2798,10 @@ class Maintenance:
             if self.running is not None:
                 self.running.update(kw)
 
-    def _add_history(self, task, manual, started, status, summary, error="") -> None:
+    def _add_history(self, task, manual, started, status, summary, error="", camera="") -> None:
         self.history.insert(0, {
             "id": uuid.uuid4().hex[:12], "task": task, "manual": bool(manual),
+            "camera": str(camera or ""),
             "started": int(started), "finished": int(time.time()), "status": status,
             "summary": summary if isinstance(summary, dict) else {}, "error": error,
             "files": (summary or {}).get("files", 0) if isinstance(summary, dict) else 0,
@@ -2338,15 +2819,57 @@ class Maintenance:
             return self._run_migrate(plan, job)
         raise RuntimeError("未知的维护任务")
 
+    def _compress_cmd(self, src: Path, tmp: Path, mode: str, params: dict, hwdecode: bool) -> list[str]:
+        enc = self.app.encoder
+        cmd = [FFMPEG, "-hide_banner", "-v", "error", "-nostdin", "-y"]
+        if mode == "vaapi":
+            cmd += ["-vaapi_device", enc.device]
+        if hwdecode and mode in ENCODER_HW_ORDER:
+            cmd += enc.decode_args(mode, True)
+        cmd += ["-i", str(src), "-map", "0:v:0", "-map", "0:a:0?"]
+        h = int(params["height"])
+        fps = int(params["fps"])
+        crf = max(1, min(51, int(params["crf"])))
+        scale = f"scale=-2:{h}:force_original_aspect_ratio=decrease"
+        gop = max(15, fps * 3)
+        if mode == "vaapi":
+            cmd += ["-vf", scale + ",format=nv12,hwupload",
+                    "-c:v", "h264_vaapi", "-qp", str(crf), "-g", str(gop),
+                    "-fps_mode", "cfr", "-r", str(fps)]
+        elif mode == "qsv":
+            cmd += ["-vf", scale + ",format=nv12",
+                    "-c:v", "h264_qsv", "-preset", "veryfast",
+                    "-global_quality", str(crf), "-g", str(gop),
+                    "-fps_mode", "cfr", "-r", str(fps)]
+        elif mode == "nvenc":
+            cmd += ["-vf", scale,
+                    "-c:v", "h264_nvenc", "-preset", "p4",
+                    "-cq", str(crf), "-b:v", "0", "-pix_fmt", "yuv420p",
+                    "-g", str(gop), "-fps_mode", "cfr", "-r", str(fps)]
+        else:
+            cmd += ["-vf", scale,
+                    "-c:v", "libx264", "-preset", "veryfast", "-crf", str(crf),
+                    "-pix_fmt", "yuv420p", "-g", str(gop),
+                    "-fps_mode", "cfr", "-r", str(fps)]
+        cmd += ["-c:a", "aac", "-b:a", "64k", "-ac", "1", "-ar", "16000",
+                "-movflags", "+faststart", "-f", "mp4", str(tmp)]
+        return cmd
+
     def _run_compress(self, plan: dict, job: dict):
         if not FFMPEG:
             raise RuntimeError("未找到 ffmpeg，无法压缩")
         root = Path(plan["root"])
         params = plan["params"]
         items = plan["items"]
-        done = skipped = failed = saved = 0
+        enc = self.app.encoder
+        mode = str((plan.get("summary") or {}).get("encoder") or "cpu")
+        if mode not in ("cpu", "vaapi", "qsv", "nvenc"):
+            mode = "cpu"
+        hwdecode_on = bool(getattr(enc, "hwdecode", False) and mode in ENCODER_HW_ORDER)
+        done = skipped = failed = saved = fallback_files = 0
         errors: list[str] = []
         status = "done"
+        camera = str(plan.get("camera") or "")
         try:
             for idx, item in enumerate(items):
                 if self.cancel_event.is_set():
@@ -2362,7 +2885,7 @@ class Maintenance:
                 except OSError:
                     skipped += 1
                     continue
-                if st.st_size != item["size"]:
+                if st.st_size != item["size"] or st.st_mtime_ns != item.get("mtime_ns", st.st_mtime_ns):
                     skipped += 1
                     continue
                 avail = free_bytes(src.parent)
@@ -2371,45 +2894,71 @@ class Maintenance:
                 self._job_update(current=item["rel"])
                 # 临时文件放在源文件同目录，避免跨文件系统 os.replace 失败
                 tmp = src.parent / f".{src.name}.cam-viewer-compress-{os.getpid()}-{uuid.uuid4().hex[:6]}.part"
-                cmd = [
-                    FFMPEG, "-hide_banner", "-v", "error", "-nostdin", "-y",
-                    "-i", str(src), "-map", "0:v:0", "-map", "0:a:0?",
-                    "-vf", f"scale=-2:{int(params['height'])}", "-r", str(int(params["fps"])),
-                    "-c:v", "libx264", "-preset", "veryfast", "-crf", str(int(params["crf"])),
-                    "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "64k",
-                    "-movflags", "+faststart", "-f", "mp4", str(tmp),
-                ]
-                try:
-                    proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL,
-                                            stderr=subprocess.DEVNULL,
-                                            creationflags=CREATE_NO_WINDOW)
-                except OSError as exc:
-                    failed += 1
-                    errors.append(f"{item['rel']}: 启动 ffmpeg 失败：{exc}")
-                    continue
+                attempts: list[tuple[str, bool]] = []
+                if mode == "cpu":
+                    attempts = [("cpu", False)]
+                else:
+                    if hwdecode_on:
+                        attempts.append((mode, True))
+                    attempts += [(mode, False), ("cpu", False)]
+                seen: set[tuple[str, bool]] = set()
+                ok = False
                 cancelled = False
-                while proc.poll() is None:
-                    if self.cancel_event.is_set():
-                        cancelled = True
-                        try:
-                            proc.kill()
-                        except Exception:
-                            pass
-                        break
-                    time.sleep(0.2)
-                try:
-                    proc.wait(timeout=5)
-                except Exception:
-                    pass
-                if cancelled:
+                used_mode = mode
+                for amode, hw in attempts:
+                    if (amode, hw) in seen:
+                        continue
+                    seen.add((amode, hw))
                     tmp.unlink(missing_ok=True)
+                    cmd = self._compress_cmd(src, tmp, amode, params, hw)
+                    try:
+                        proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL,
+                                                stderr=subprocess.DEVNULL,
+                                                creationflags=CREATE_NO_WINDOW)
+                    except OSError as exc:
+                        errors.append(f"{item['rel']}: 启动 ffmpeg 失败：{exc}")
+                        break
+                    while proc.poll() is None:
+                        if self.cancel_event.is_set():
+                            cancelled = True
+                            try:
+                                proc.kill()
+                            except Exception:
+                                pass
+                            break
+                        time.sleep(0.2)
+                    try:
+                        proc.wait(timeout=5)
+                    except Exception:
+                        pass
+                    if cancelled:
+                        tmp.unlink(missing_ok=True)
+                        break
+                    if proc.returncode == 0 and tmp.is_file() and mp4_cache_valid(tmp):
+                        ok = True
+                        used_mode = amode
+                        break
+                    tmp.unlink(missing_ok=True)
+                if cancelled:
                     status = "cancelled"
                     break
-                if proc.returncode != 0 or not tmp.is_file() or not mp4_cache_valid(tmp):
-                    tmp.unlink(missing_ok=True)
+                if not ok:
                     failed += 1
                     errors.append(f"{item['rel']}: 转码失败")
                     self._job_update(done=done + skipped + failed)
+                    continue
+                if used_mode != mode:
+                    fallback_files += 1
+                # 转码期间源文件被写入/替换/压缩时放弃替换，避免覆盖新内容
+                try:
+                    st_now = src.stat()
+                except OSError:
+                    tmp.unlink(missing_ok=True)
+                    skipped += 1
+                    continue
+                if st_now.st_size != st.st_size or st_now.st_mtime_ns != st.st_mtime_ns:
+                    tmp.unlink(missing_ok=True)
+                    skipped += 1
                     continue
                 old_size = st.st_size
                 new_size = tmp.stat().st_size
@@ -2421,6 +2970,8 @@ class Maintenance:
                         self.compressed[key] = {
                             "size": old_size, "mtime_ns": st.st_mtime_ns,
                             "at": int(time.time()), "no_gain": True, "saved": 0,
+                            "cam": item.get("cam") or camera, "camera": camera,
+                            "encoder": used_mode,
                         }
                     self._job_update(done=done + skipped + failed)
                     continue
@@ -2441,6 +2992,8 @@ class Maintenance:
                     self.compressed[key] = {
                         "size": newst.st_size, "mtime_ns": newst.st_mtime_ns,
                         "at": int(time.time()), "no_gain": False, "saved": max(0, gain),
+                        "cam": item.get("cam") or camera, "camera": camera,
+                        "encoder": used_mode,
                     }
                 self._job_update(done=done + skipped + failed, saved_bytes=saved)
         finally:
@@ -2449,7 +3002,8 @@ class Maintenance:
         self._rescan_linked()
         summary = {"files": len(items), "bytes": sum(i["size"] for i in items),
                    "compressed": done, "skipped": skipped, "failed": failed,
-                   "saved": saved, "errors": errors[:5]}
+                   "saved": saved, "encoder": mode, "fallback_files": fallback_files,
+                   "camera": camera, "errors": errors[:5]}
         if failed and status == "done":
             status = "failed" if done == 0 else "done"
         return status, summary
@@ -2459,6 +3013,7 @@ class Maintenance:
         root = Path(plan["root"])
         cfg = plan["params"]
         items = plan["items"]
+        camera = str(plan.get("camera") or "")
         mode = cfg.get("mode", "recycle")
         status = "done"
         errors: list[str] = []
@@ -2472,9 +3027,15 @@ class Maintenance:
                 scan_root = Path(item.get("scan_root") or root)
                 if not _path_under(src, scan_root) or not src.is_file():
                     continue
-                self._job_update(current=item["rel"])
                 try:
                     st = src.stat()
+                except OSError as exc:
+                    errors.append(f"{item['rel']}: {exc}")
+                    continue
+                if st.st_size != item.get("size", st.st_size) or st.st_mtime_ns != item.get("mtime_ns", st.st_mtime_ns):
+                    continue
+                self._job_update(current=item["rel"])
+                try:
                     src.unlink()
                 except OSError as exc:
                     errors.append(f"{item['rel']}: {exc}")
@@ -2488,12 +3049,13 @@ class Maintenance:
             for sr in self.app.scan_roots():
                 self._prune_empty_dirs(sr)
             purged = self._purge_expired_trash(root, int(cfg.get("trash_days", 7)),
-                                              float(cfg.get("trash_max_gb") or 0))
+                                              float(cfg.get("trash_max_gb") or 0),
+                                              camera=camera or None)
             self._rescan(root)
             self._rescan_linked()
             summary = {"files": len(items), "bytes": deleted_bytes, "moved": 0,
                        "deleted": deleted, "freed": deleted_bytes, "mode": "delete",
-                       "batch": "", "purged": purged, "errors": errors[:5]}
+                       "camera": camera, "batch": "", "purged": purged, "errors": errors[:5]}
             if errors and deleted == 0 and status == "done":
                 status = "failed"
             return status, summary
@@ -2508,7 +3070,7 @@ class Maintenance:
         batch_id = batch_dir.name
         manifest = {"id": batch_id, "task": "cleanup", "created": int(time.time()),
                     "root": str(root), "status": "running", "ops": [],
-                    "files": 0, "bytes": 0}
+                    "camera": camera, "files": 0, "bytes": 0}
         ops = manifest["ops"]
         try:
             recycle_root.mkdir(parents=True, exist_ok=True)
@@ -2572,20 +3134,22 @@ class Maintenance:
                     pass
             raise
         purged = self._purge_expired_trash(root, int(cfg.get("trash_days", 7)),
-                                              float(cfg.get("trash_max_gb") or 0))
+                                              float(cfg.get("trash_max_gb") or 0),
+                                              camera=camera or None)
         self._rescan(root)
         self._rescan_linked()
         summary = {"files": len(ops), "bytes": manifest["bytes"], "moved": len(ops),
-                   "deleted": 0, "freed": 0, "mode": "recycle",
+                   "deleted": 0, "freed": 0, "mode": "recycle", "camera": camera,
                    "batch": batch_id if ops else "", "purged": purged, "errors": errors[:5]}
         return status, summary
 
-    def _list_trash_batches(self, root: Path | None = None) -> list[dict]:
+    def _list_trash_batches(self, root: Path | None = None, camera: str | None = None) -> list[dict]:
         root = root or self.app.root
         if not root:
             return []
         rdir = Path(root) / RECYCLE_DIR
         out = []
+        cam_filter = str(camera or "").strip()
         try:
             dirs = [p for p in rdir.iterdir() if p.is_dir()]
         except OSError:
@@ -2598,17 +3162,26 @@ class Maintenance:
             ops = m.get("ops")
             if not isinstance(ops, list):
                 continue
+            batch_cam = str(m.get("camera") or "").strip()
+            if not batch_cam:
+                cams = {str(o.get("cam") or "").strip() for o in ops if isinstance(o, dict)}
+                cams.discard("")
+                if len(cams) == 1:
+                    batch_cam = next(iter(cams))
+            if cam_filter and batch_cam != cam_filter:
+                continue
             out.append({
                 "id": d.name, "created": int(m.get("created") or 0),
-                "files": len(ops),
+                "files": len(ops), "camera": batch_cam,
                 "bytes": sum(int(o.get("size") or 0) for o in ops if isinstance(o, dict)),
             })
         out.sort(key=lambda x: x.get("created", 0), reverse=True)
         return out
 
-    def _select_trash_purge(self, root: Path, days: int, max_gb: float = 0) -> list[dict]:
+    def _select_trash_purge(self, root: Path, days: int, max_gb: float = 0,
+                            camera: str | None = None) -> list[dict]:
         """回收站清理规则：超过保留天数或总大小超过上限，满足任意一条即删除，按最旧批次优先。"""
-        batches = sorted(self._list_trash_batches(root),
+        batches = sorted(self._list_trash_batches(root, camera=camera),
                          key=lambda x: (x.get("created", 0), x.get("id", "")))
         limit = int(round(float(max_gb or 0) * 1024 ** 3))
         total = sum(int(b.get("bytes") or 0) for b in batches)
@@ -2622,10 +3195,11 @@ class Maintenance:
                 total -= int(b.get("bytes") or 0)
         return chosen
 
-    def _purge_expired_trash(self, root: Path, days: int, max_gb: float = 0) -> dict:
+    def _purge_expired_trash(self, root: Path, days: int, max_gb: float = 0,
+                             camera: str | None = None) -> dict:
         rdir = root / RECYCLE_DIR
         purged_files = purged_bytes = 0
-        for b in self._select_trash_purge(root, days, max_gb):
+        for b in self._select_trash_purge(root, days, max_gb, camera=camera):
             batch_dir = rdir / b["id"]
             try:
                 m = json.loads((batch_dir / "manifest.json").read_text("utf-8"))
@@ -2650,13 +3224,14 @@ class Maintenance:
                 continue
         return {"files": purged_files, "bytes": purged_bytes}
 
-    def purge_expired_trash(self) -> dict:
+    def purge_expired_trash(self, camera: str | None = None) -> dict:
         root = self.app.root
         if not root:
             return {}
-        cl = self.config["cleanup"]
+        cl = self.config_for(camera)["cleanup"] if camera else self.config["cleanup"]
         return self._purge_expired_trash(Path(root), int(cl["trash_days"]),
-                                         float(cl.get("trash_max_gb") or 0))
+                                         float(cl.get("trash_max_gb") or 0),
+                                         camera=str(camera or "").strip() or None)
 
     def restore_batch(self, batch_id: str) -> dict:
         if not BATCH_ID_RE.match(str(batch_id or "")):
@@ -2680,7 +3255,8 @@ class Maintenance:
             return self._run_restore(batch_dir, ops, job)
 
         return self._launch("restore", None, True, runner=runner,
-                            total=total, bytes_total=total_bytes)
+                            total=total, bytes_total=total_bytes,
+                            camera=str(m.get("camera") or ""))
 
     def _run_restore(self, batch_dir: Path, ops: list, job: dict):
         root = Path(self.app.root)
@@ -2738,6 +3314,7 @@ class Maintenance:
         else:
             m = {"id": batch_dir.name, "task": "cleanup", "created": int(time.time()),
                  "root": str(root), "status": "partial",
+                 "camera": str(job.get("camera") or ""),
                  "ops": [op for _, _, op in remaining],
                  "files": len(remaining),
                  "bytes": sum(int(op.get("size") or 0) for _, _, op in remaining)}
@@ -2768,6 +3345,8 @@ class Maintenance:
             out.append({
                 "id": p.stem, "created": int(m.get("created") or 0),
                 "finished": int(m.get("finished") or 0), "status": status,
+                "camera": str(m.get("camera") or ""),
+                "merge": str(m.get("merge") or "none"),
                 "source_root": m.get("source_root", ""), "dest_root": m.get("dest_root", ""),
                 "files": len(ops), "bytes": sum(int(o.get("size") or 0) for o in ops if isinstance(o, dict)),
                 "error": m.get("error", ""),
@@ -2788,20 +3367,89 @@ class Maintenance:
                     out[k] = v
             self.compressed = out
 
+    def _rewrite_compressed_ops(self, ops: list[dict], reverse: bool = False) -> None:
+        """迁移/回滚后同步已压缩记录：普通迁移把记录从源路径搬到目标路径。
+
+        目录模板可自定义后，目标文件名与源不同，不能再用目录前缀改写；按 op 精确搬迁。
+        合并迁移的源文件已被合并文件替代，源文件的已压缩记录直接移除。
+        """
+        changed = False
+        with self.lock:
+            for op in ops:
+                if op.get("merged"):
+                    for p in (op.get("orig_paths") or []):
+                        k = os.path.normcase(os.path.abspath(str(p)))
+                        if self.compressed.pop(k, None) is not None:
+                            changed = True
+                    k = os.path.normcase(os.path.abspath(str(op.get("dst") or "")))
+                    if self.compressed.pop(k, None) is not None:
+                        changed = True
+                    continue
+                old_p = op.get("dst") if reverse else op.get("src")
+                new_p = op.get("src") if reverse else op.get("dst")
+                if not old_p or not new_p:
+                    continue
+                ok = os.path.normcase(os.path.abspath(str(old_p)))
+                nk = os.path.normcase(os.path.abspath(str(new_p)))
+                rec = self.compressed.pop(ok, None)
+                if rec:
+                    rec = dict(rec)
+                    rec["mtime_ns"] = int(op.get("mtime_ns") or rec.get("mtime_ns") or 0)
+                    rec["cam"] = str(op.get("cam") or rec.get("cam") or "")
+                    self.compressed[nk] = rec
+                    changed = True
+        if changed:
+            self._save()
+
+    def _run_ffmpeg_merge(self, cmd: list[str], tmp: Path) -> bool:
+        """执行合并用的 ffmpeg 命令；可被取消。返回是否成功产出文件。"""
+        tmp.unlink(missing_ok=True)
+        try:
+            proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                    creationflags=CREATE_NO_WINDOW)
+        except OSError:
+            return False
+        cancelled = False
+        while proc.poll() is None:
+            if self.cancel_event.is_set():
+                cancelled = True
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+                break
+            time.sleep(0.2)
+        try:
+            proc.wait(timeout=5)
+        except Exception:
+            pass
+        if cancelled:
+            tmp.unlink(missing_ok=True)
+            raise _MaintCancelled()
+        if proc.returncode != 0:
+            tmp.unlink(missing_ok=True)
+            return False
+        return tmp.is_file() and mp4_cache_valid(tmp)
+
     def _run_migrate(self, plan: dict, job: dict):
         root = Path(plan["root"])
         dest = Path(plan["summary"]["dest"])
         items = plan["items"]
+        groups = plan.get("groups") or []
+        merge = str(plan["summary"].get("merge") or "none")
+        camera = str(plan.get("camera") or "")
         if plan["summary"].get("conflicts"):
             raise RuntimeError("目标目录存在同名文件，请处理冲突后再试")
         if not _path_under(dest, dest) or not path_allowed(dest, self.cache_dir):
             raise RuntimeError("迁移目标目录不在授权目录内")
         if not dir_writable(dest):
             raise RuntimeError("迁移目标目录没有读写权限")
-        avail = free_bytes(dest)
-        total_bytes = sum(i["size"] for i in items)
-        if 0 <= avail < total_bytes + 16 * 1024 * 1024:
+        available = free_bytes(dest)
+        total_bytes = sum(int(i["size"]) for i in items)
+        if 0 <= available < total_bytes + 16 * 1024 * 1024:
             raise RuntimeError("目标目录剩余空间不足")
+        if not groups:
+            raise RuntimeError("迁移清单为空")
         run_id = time.strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:4]
         manifest_path = self._migration_dir() / f"{run_id}.json"
         dest_key = os.path.normcase(os.path.abspath(str(dest)))
@@ -2811,58 +3459,187 @@ class Maintenance:
         )
         manifest = {"id": run_id, "created": int(time.time()), "source_root": str(root),
                     "dest_root": str(dest), "status": "running", "ops": [], "error": "",
+                    "camera": camera, "merge": merge,
+                    "dir_template": plan["summary"].get("dir_template", ""),
+                    "name_template": plan["summary"].get("name_template", ""),
                     "linked_created": not already_linked}
         ops = manifest["ops"]
         moved: list[dict] = []
+        backups: list[tuple[Path, Path, dict]] = []
+        backup_root = root / WORK_DIR / f"migrate-{run_id}"
         status = "done"
         try:
             _atomic_json(manifest_path, manifest)
-            for idx, item in enumerate(items):
+            for gi, group in enumerate(groups):
                 if self.cancel_event.is_set():
                     raise _MaintCancelled()
-                src = Path(item["path"])
-                dst = Path(item["dest"])
-                if not _path_under(src, root) or not src.is_file():
-                    raise RuntimeError(f"源文件不存在：{item['rel']}")
+                srcs = [Path(it["path"]) for it in group["sources"]]
+                dst = Path(group["dest"])
                 if not _path_under(dst, dest):
-                    raise RuntimeError(f"目标路径越界：{item['dest_rel']}")
+                    raise RuntimeError(f"目标路径越界：{group['dest_rel']}")
                 if dst.exists():
-                    raise RuntimeError(f"目标文件已存在：{item['dest_rel']}")
+                    raise RuntimeError(f"目标文件已存在：{group['dest_rel']}")
+                snaps = []
+                for it, src in zip(group["sources"], srcs):
+                    if not _path_under(src, root) or not src.is_file():
+                        raise RuntimeError(f"源文件不存在：{it['rel']}")
+                    st = src.stat()
+                    if st.st_size != it["size"] or st.st_mtime_ns != it["mtime_ns"]:
+                        raise RuntimeError(
+                            f"源文件在预览后发生变化（可能已被压缩或仍在写入）：{it['rel']}，请重新预览")
+                    snaps.append(st)
                 dst.parent.mkdir(parents=True, exist_ok=True)
                 tmp = dst.parent / f".{dst.name}.cam-viewer-part"
-                self._job_update(current=item["dest_rel"])
+                self._job_update(current=group["dest_rel"])
                 base_done = job.get("bytes_done", 0)
-                def on_bytes(n, base=base_done):
-                    with self.lock:
-                        if self.running is not None:
-                            self.running["bytes_done"] = base + n
-                _copy_verified(src, tmp, self.cancel_event, on_bytes)
-                try:
+                base_units = gi
+                if len(group["sources"]) == 1:
+                    item = group["sources"][0]
+                    src = srcs[0]
+                    def on_bytes(n, base=base_done):
+                        with self.lock:
+                            if self.running is not None:
+                                self.running["bytes_done"] = base + n
+                    _copy_verified(src, tmp, self.cancel_event, on_bytes)
                     st = src.stat()
+                    if st.st_size != item["size"] or st.st_mtime_ns != item["mtime_ns"]:
+                        tmp.unlink(missing_ok=True)
+                        raise RuntimeError(f"迁移期间源文件发生变化：{item['rel']}")
+                    try:
+                        os.replace(tmp, dst)
+                        os.utime(dst, ns=(st.st_atime_ns, st.st_mtime_ns))
+                    except BaseException:
+                        tmp.unlink(missing_ok=True)
+                        raise
+                    _write_sources_meta(dst.parent, [{
+                        "name": dst.name, "start": item["start"], "dur": item.get("dur") or 60.0,
+                    }])
+                    op = {"src": str(src), "dst": str(dst), "rel": item["rel"],
+                          "dest_rel": item["dest_rel"], "size": st.st_size,
+                          "mtime_ns": st.st_mtime_ns, "cam": item["cam"], "day": item["day"],
+                          "start": item["start"], "dur": item.get("dur") or 60.0}
+                    ops.append(op)
+                    moved.append(op)
+                    _atomic_json(manifest_path, manifest)
+                    try:
+                        src.unlink()
+                    except OSError as exc:
+                        # 源文件删不掉：清掉刚复制出的目标副本与元数据，保持一致
+                        try:
+                            dst.unlink(missing_ok=True)
+                        except OSError:
+                            pass
+                        _write_sources_meta(dst.parent, [], remove=[dst.name])
+                        ops.remove(op)
+                        moved.remove(op)
+                        _atomic_json(manifest_path, manifest)
+                        raise RuntimeError(f"删除源文件失败：{item['rel']}：{exc}")
+                    self._job_update(done=base_units + 1, bytes_done=base_done + st.st_size)
+                    continue
+
+                # ---- 按小时合并：多个源片段无损拼接（失败自动改用 CPU 重编码兜底）----
+                if not FFMPEG:
+                    raise RuntimeError("未找到 ffmpeg，无法按小时合并")
+                list_path = dst.parent / f".{dst.name}.cam-viewer-concat.txt"
+                lines = []
+                for src in srcs:
+                    esc_path = str(src).replace("'", "'\\''")
+                    lines.append(f"file '{esc_path}'\n")
+                try:
+                    list_path.write_text("".join(lines), "utf-8")
+                except OSError as exc:
+                    raise RuntimeError(f"写入合并清单失败：{exc}")
+                try:
+                    copy_cmd = [
+                        FFMPEG, "-hide_banner", "-v", "error", "-nostdin", "-y",
+                        "-f", "concat", "-safe", "0", "-i", str(list_path),
+                        "-map", "0:v:0", "-map", "0:a:0?",
+                        "-c", "copy", "-movflags", "+faststart", "-f", "mp4", str(tmp),
+                    ]
+                    ok = self._run_ffmpeg_merge(copy_cmd, tmp)
+                    if not ok:
+                        reenc_cmd = [
+                            FFMPEG, "-hide_banner", "-v", "error", "-nostdin", "-y",
+                            "-f", "concat", "-safe", "0", "-i", str(list_path),
+                            "-map", "0:v:0", "-map", "0:a:0?",
+                            "-c:v", "libx264", "-preset", "veryfast", "-crf", "20",
+                            "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "64k",
+                            "-ac", "1", "-ar", "16000", "-movflags", "+faststart",
+                            "-f", "mp4", str(tmp),
+                        ]
+                        ok = self._run_ffmpeg_merge(reenc_cmd, tmp)
+                finally:
+                    list_path.unlink(missing_ok=True)
+                if not ok or not tmp.is_file() or not mp4_cache_valid(tmp):
+                    tmp.unlink(missing_ok=True)
+                    raise RuntimeError(f"按小时合并失败：{group['dest_rel']}")
+                probe_dur = 0.0
+                try:
+                    probe_dur = float(self.app.encoder.probe_duration(str(tmp)) or 0.0)
+                except Exception:
+                    probe_dur = 0.0
+                if probe_dur <= 0.2:
+                    tmp.unlink(missing_ok=True)
+                    raise RuntimeError(f"合并结果时长校验失败：{group['dest_rel']}")
+                # 合并耗时较长，落盘前再次确认所有源文件在合并期间没有被改写/追加
+                for it, src, st0 in zip(group["sources"], srcs, snaps):
+                    try:
+                        st1 = src.stat()
+                    except OSError:
+                        tmp.unlink(missing_ok=True)
+                        raise RuntimeError(f"合并期间源文件消失：{it['rel']}")
+                    if st1.st_size != st0.st_size or st1.st_mtime_ns != st0.st_mtime_ns:
+                        tmp.unlink(missing_ok=True)
+                        raise RuntimeError(f"合并期间源文件发生变化：{it['rel']}")
+                try:
                     os.replace(tmp, dst)
-                    os.utime(dst, ns=(st.st_atime_ns, st.st_mtime_ns))
+                    os.utime(dst, ns=(snaps[0].st_atime_ns, snaps[0].st_mtime_ns))
                 except BaseException:
                     tmp.unlink(missing_ok=True)
                     raise
-                op = {"src": str(src), "dst": str(dst), "rel": item["rel"],
-                      "dest_rel": item["dest_rel"], "size": st.st_size,
-                      "mtime_ns": st.st_mtime_ns, "cam": item["cam"], "day": item["day"]}
-                ops.append(op)
-                moved.append(op)
-                _atomic_json(manifest_path, manifest)
+                _write_sources_meta(dst.parent, [{
+                    "name": dst.name, "start": group["start"], "dur": round(probe_dur, 3),
+                }])
+                group_backups: list[tuple[Path, Path, dict]] = []
                 try:
-                    src.unlink()
-                except OSError as exc:
-                    # 源文件删不掉：直接清掉刚复制出的目标副本，保持一致
+                    for bi, (it, src) in enumerate(zip(group["sources"], srcs)):
+                        bp = backup_root / f"{gi}-{bi}-{src.name}"
+                        bp.parent.mkdir(parents=True, exist_ok=True)
+                        os.replace(src, bp)
+                        group_backups.append((src, bp, it))
+                except BaseException:
+                    for orig, bp, _it in reversed(group_backups):
+                        try:
+                            if bp.exists():
+                                orig.parent.mkdir(parents=True, exist_ok=True)
+                                os.replace(bp, orig)
+                        except OSError:
+                            pass
                     try:
                         dst.unlink(missing_ok=True)
                     except OSError:
                         pass
-                    ops.remove(op)
-                    moved.remove(op)
-                    _atomic_json(manifest_path, manifest)
-                    raise RuntimeError(f"删除源文件失败：{item['rel']}：{exc}")
-                self._job_update(done=idx + 1, bytes_done=base_done + st.st_size)
+                    _write_sources_meta(dst.parent, [], remove=[dst.name])
+                    raise
+                backups.extend(group_backups)
+                restore_path = srcs[0].parent / dst.name
+                op = {"src": str(restore_path), "dst": str(dst), "rel": group["sources"][0]["rel"],
+                      "dest_rel": group["dest_rel"], "size": dst.stat().st_size,
+                      "orig_bytes": group["size"], "mtime_ns": snaps[0].st_mtime_ns,
+                      "cam": group["cam"], "day": group["day"], "start": group["start"],
+                      "dur": round(probe_dur, 3), "merged": True,
+                      "count": len(srcs), "sources": [it["rel"] for it in group["sources"]],
+                      "orig_paths": [str(s) for s in srcs]}
+                ops.append(op)
+                moved.append(op)
+                _atomic_json(manifest_path, manifest)
+                self._job_update(done=base_units + 1, bytes_done=base_done + group["size"])
+            if backup_root.exists():
+                shutil.rmtree(backup_root, ignore_errors=True)
+            try:
+                (root / WORK_DIR).rmdir()
+            except OSError:
+                pass
             self._prune_empty_dirs(root)
             # 不切换当前主目录：摄像头继续往原目录写，新目录作为归档目录关联进来，
             # 两个目录里同名顶层摄像头文件夹会合并到同一条时间轴。
@@ -2875,9 +3652,16 @@ class Maintenance:
             manifest["status"] = "done"
             manifest["finished"] = int(time.time())
             _atomic_json(manifest_path, manifest)
-            self._rewrite_compressed_prefix(root, dest)
-            return "done", {"files": len(ops), "bytes": sum(o["size"] for o in ops),
-                            "dest": str(dest), "run_id": run_id, "linked": True}
+            self._rewrite_compressed_ops(ops)
+            merged_saved = 0
+            if merge == "hourly":
+                merged_saved = max(0, total_bytes - sum(int(o.get("size") or 0) for o in ops))
+            summary = {"files": len(items), "outputs": len(ops),
+                       "bytes": total_bytes, "dest": str(dest),
+                       "run_id": run_id, "linked": True, "merge": merge,
+                       "camera": camera,
+                       "saved_by_merge": merged_saved}
+            return "done", summary
         except BaseException as exc:
             cancelled = isinstance(exc, _MaintCancelled) or self.cancel_event.is_set()
             if manifest.get("linked") and manifest.get("linked_created", True):
@@ -2886,7 +3670,30 @@ class Maintenance:
                 except Exception:
                     pass
                 manifest["linked"] = False
-            rb_errors = self._rollback_ops(moved, root)
+            rb_errors: list[str] = []
+            merged_ops = [o for o in moved if o.get("merged")]
+            plain_ops = [o for o in moved if not o.get("merged")]
+            for op in reversed(merged_ops):
+                try:
+                    p = Path(op["dst"])
+                    p.unlink(missing_ok=True)
+                    _write_sources_meta(p.parent, [], remove=[p.name])
+                except OSError as e:
+                    rb_errors.append(f"{op.get('dest_rel', '?')}: {e}")
+            for orig, bp, _it in reversed(backups):
+                try:
+                    if bp.exists():
+                        if orig.exists():
+                            rb_errors.append(f"原位置已存在文件：{orig}")
+                        else:
+                            orig.parent.mkdir(parents=True, exist_ok=True)
+                            os.replace(bp, orig)
+                except OSError as e:
+                    rb_errors.append(f"{orig}: {e}")
+            if plain_ops:
+                rb_errors += self._rollback_ops(plain_ops, root)
+            if backup_root.exists():
+                shutil.rmtree(backup_root, ignore_errors=True)
             manifest["status"] = "rolled_back" if not rb_errors else "rollback_failed"
             manifest["error"] = "" if cancelled else (str(exc) or type(exc).__name__)
             if rb_errors:
@@ -2952,7 +3759,8 @@ class Maintenance:
             return self._run_rollback(manifest_path, manifest, job)
 
         return self._launch("rollback_migration", None, True, runner=runner,
-                            total=len(ops), bytes_total=total_bytes)
+                            total=len(ops), bytes_total=total_bytes,
+                            camera=str(manifest.get("camera") or ""))
 
     def _run_rollback(self, manifest_path: Path, manifest: dict, job: dict):
         ops = manifest["ops"]
@@ -2971,12 +3779,18 @@ class Maintenance:
                             self.running["bytes_done"] = base + n
                 _copy_verified(src_dest, tmp, self.cancel_event, on_bytes)
                 os.replace(tmp, original)
+                if op.get("start") is not None:
+                    _write_sources_meta(original.parent, [{
+                        "name": original.name, "start": int(op.get("start") or 0),
+                        "dur": float(op.get("dur") or 60.0),
+                    }])
+                _write_sources_meta(src_dest.parent, [], remove=[src_dest.name])
                 src_dest.unlink()
                 done += 1
                 self._job_update(done=i + 1, bytes_done=base_done + int(op.get("size") or 0))
             source_root = Path(manifest["source_root"])
             dest_root = Path(manifest["dest_root"])
-            self._rewrite_compressed_prefix(dest_root, source_root)
+            self._rewrite_compressed_ops(ops, reverse=True)
             self._prune_empty_dirs(dest_root)
             manifest["status"] = "rolled_back"
             manifest["rollback_finished"] = int(time.time())
@@ -3035,29 +3849,38 @@ class Maintenance:
         if self.app.root:
             self._rescan(Path(self.app.root))
 
-    def api_state(self) -> dict:
+    def api_state(self, camera: str | None = None) -> dict:
         root = self.app.root if self.app.root_allowed() else None
+        cam = str(camera or "").strip()
+        cfg = self.config_for(cam or None)
         with self.lock:
             running = dict(self.running) if self.running else None
-            history = [dict(h) for h in self.history[:12]]
-            cfg = {k: dict(v) for k, v in self.config.items()}
-            comp = self.compressed
+            history = [dict(h) for h in self.history[:50] if
+                       (not cam or str(h.get("camera") or "") == cam)][:12]
+            comp = {k: v for k, v in self.compressed.items() if
+                    (not cam or str((v or {}).get("cam") or (v or {}).get("camera") or "") == cam)}
             compressed_info = {
                 "count": len(comp),
                 "saved": sum(int((v or {}).get("saved") or 0) for v in comp.values()),
+                "camera": cam,
             }
-        batches = self._list_trash_batches(root)
+            cameras = self._camera_names()
+        batches = self._list_trash_batches(root, camera=cam or None)
         trash = {
             "batches": batches[:10],
             "files": sum(b["files"] for b in batches),
             "bytes": sum(b["bytes"] for b in batches),
             "keep_days": int(cfg["cleanup"]["trash_days"]),
             "max_gb": float(cfg["cleanup"].get("trash_max_gb") or 0),
+            "camera": cam,
         }
-        migrations = self._list_migrations()
+        migrations = [m for m in self._list_migrations()
+                      if (not cam or not m.get("camera") or m.get("camera") == cam)]
         return {
             "version": VERSION,
             "root": str(root) if root else None,
+            "camera": cam,
+            "cameras": cameras,
             "config": cfg, "running": running, "history": history,
             "trash": trash, "migrations": migrations,
             "compressed": compressed_info,
@@ -3379,7 +4202,7 @@ class Handler(BaseHTTPRequestHandler):
             "restricted": bool(roots),
             "authorized_roots": drive_info,
             "stats": st["stats"] or {
-                "files": 0, "bytes": 0, "days": 0, "cameras": [],
+                "files": 0, "bytes": 0, "days": 0, "cameras": [], "camera_stats": [],
                 "skipped": 0, "scan_seconds": 0, "first": None, "last": None,
             },
             "recent": st["recent"],
@@ -3415,7 +4238,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def _api_days(self, q):
         idx = self.app.index if self.app.root_allowed() else None
-        self._json(idx.day_list() if idx else [])
+        cam = (q.get("camera") or "").strip() or None
+        self._json(idx.day_list(camera=cam) if idx else [])
 
     # -- 目录浏览 ---------------------------------------------------------
     def _api_fs_drives(self, q):
@@ -3490,13 +4314,15 @@ class Handler(BaseHTTPRequestHandler):
         return self._err(500, f"{type(exc).__name__}: {exc}")
 
     def _api_mt_status(self, q):
-        self._json(self.app.maintenance.api_state())
+        cam = (q.get("camera") or "").strip() or None
+        self._json(self.app.maintenance.api_state(camera=cam))
 
     def _api_mt_config(self):
         try:
             data = self._read_json_body()
             patch = data.get("config") if isinstance(data.get("config"), dict) else data
-            state = self.app.maintenance.update_config(patch)
+            cam = str(data.get("camera") or (patch.get("camera") if isinstance(patch, dict) else "") or "").strip() or None
+            state = self.app.maintenance.update_config(patch, camera=cam)
         except Exception as exc:
             return self._mt_fail(exc)
         self._json(state)
@@ -3505,7 +4331,8 @@ class Handler(BaseHTTPRequestHandler):
         try:
             data = self._read_json_body()
             task = str(data.get("task") or "")
-            self._json(self.app.maintenance.preview(task))
+            cam = str(data.get("camera") or "").strip() or None
+            self._json(self.app.maintenance.preview(task, camera=cam))
         except Exception as exc:
             return self._mt_fail(exc)
 
@@ -3652,7 +4479,7 @@ class Handler(BaseHTTPRequestHandler):
         idx = self.app.index if self.app.root_allowed() else None
         if not idx:
             return self._json({"date": day, "count": 0, "seconds": 0, "segments": []})
-        segs = idx.day_segments(day)
+        segs = idx.day_segments(day, camera=(q.get("camera") or "").strip() or None)
         enc = self.app.encoder
         items = []
         for s in segs:

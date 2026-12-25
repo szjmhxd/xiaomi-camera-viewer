@@ -43,7 +43,7 @@ from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-VERSION = "1.12.2"
+VERSION = "1.12.3"
 
 
 def base_path() -> str:
@@ -791,6 +791,21 @@ class Index:
             tag = hashlib.sha1(os.path.normcase(os.path.abspath(p)).encode("utf-8")).hexdigest()[:8]
             scans.append((Path(p), f"@{tag}/", str(ent.get("camera") or "").strip()))
 
+        # 允许一个录像目录嵌套在另一个录像目录里（例如把某个摄像头文件夹单独添加为活动目录）。
+        # 扫描外层目录时跳过内层目录，交给内层扫描单独处理，避免同一文件被重复计算或归错摄像头。
+        scan_abs = [os.path.normcase(os.path.abspath(str(r))) for r, _, _ in scans]
+        scan_real = [_norm_real(r) for r, _, _ in scans]
+        nested_skip: list[set[str]] = []
+        for i, r in enumerate(scans):
+            skip: set[str] = set()
+            for j, key in enumerate(scan_abs):
+                if i == j:
+                    continue
+                if _path_under(scan_real[j], scan_real[i]) and scan_real[j] != scan_real[i]:
+                    skip.add(key)
+                    skip.add(scan_real[j])
+            nested_skip.append(skip)
+
         binding_map = {
             os.path.normcase(os.path.abspath(str(b.get("path") or ""))): str(b.get("camera") or "").strip()
             for b in self.camera_bindings
@@ -798,11 +813,12 @@ class Index:
         }
         cam_cache: dict[tuple[str, str], str] = {}
 
-        for scan_root, prefix, fixed_cam in scans:
+        for scan_i, (scan_root, prefix, fixed_cam) in enumerate(scans):
             stack = [scan_root]
             root_str = str(scan_root)
             single_cam = _is_single_camera_root(scan_root)
             root_cam_name = _root_camera_name(root_str)
+            skip_roots = nested_skip[scan_i]
             while stack:
                 d = stack.pop()
                 meta = load_sources(str(d))
@@ -816,6 +832,9 @@ class Index:
                             self.progress += 1
                             if e.is_dir(follow_symlinks=False):
                                 if e.name in (".git", "node_modules", "#recycle", "@eaDir", ".cam-viewer-recycle", ".cam-viewer-tmp"):
+                                    continue
+                                if skip_roots and (_norm_real(e.path) in skip_roots or
+                                                   os.path.normcase(os.path.abspath(e.path)) in skip_roots):
                                     continue
                                 stack.append(Path(e.path))
                                 continue
@@ -1490,7 +1509,7 @@ class App:
                 continue
             seen.add(key)
             cam = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", str(camera or "")).strip(" .")[:80]
-            out.append({"path": str(p), "camera": cam})
+            out.append({"path": str(p), "camera": cam, "archive": bool(item.get("archive"))})
         return out
 
     @staticmethod
@@ -1536,9 +1555,8 @@ class App:
                     continue
             except OSError:
                 continue
-            if self._roots_overlap(p, self.root):
-                continue
-            out.append({"path": str(p), "camera": ent.get("camera", "")})
+            out.append({"path": str(p), "camera": ent.get("camera", ""),
+                        "archive": bool(ent.get("archive"))})
         return out
 
     def scan_roots(self) -> list[Path]:
@@ -1555,7 +1573,7 @@ class App:
         cfg["camera_bindings"] = self.camera_bindings
         save_config(self.cache_dir, cfg)
 
-    def link_root(self, path, camera: str = "", wait: bool = False) -> dict:
+    def link_root(self, path, camera: str = "", wait: bool = False, archive: bool = False) -> dict:
         if not self.root:
             raise RuntimeError("请先选择录像目录")
         target = Path(os.path.normpath(os.path.expanduser(str(path or "").strip())))
@@ -1563,22 +1581,18 @@ class App:
             raise NotADirectoryError(str(target))
         if not path_allowed(target, self.cache_dir):
             raise PermissionError("关联目录不在授权目录内")
-        if not dir_writable(target):
-            raise PermissionError("关联目录没有读写权限，请选择可写文件夹")
         key = _norm_real(target)
+        if key == _norm_real(self.root):
+            raise ValueError("不能把当前主录像目录重复添加为活动目录")
         existing = next((e for e in self.linked_roots if _norm_real(e["path"]) == key), None)
-        for other in self.scan_roots():
-            # 已在关联列表里的目录允许更新“归入摄像头”，只拦截与其他目录的嵌套
-            if existing is not None and _norm_real(other) == key:
-                continue
-            if self._roots_overlap(target, other):
-                raise ValueError("关联目录不能与当前录像目录或已关联目录相同或互相嵌套")
         cam = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", str(camera or "")).strip(" .")[:80]
         if existing is not None:
             existing["camera"] = cam
             existing["path"] = str(target)
+            if archive:
+                existing["archive"] = True
         else:
-            self.linked_roots.append({"path": str(target), "camera": cam})
+            self.linked_roots.append({"path": str(target), "camera": cam, "archive": bool(archive)})
         self._save_root_cfg()
         self.set_root(self.root, wait=wait)
         return self.status()
@@ -1687,9 +1701,10 @@ class App:
             out.append(item)
         out.sort(key=lambda x: (x["root"], x["folder"]))
         main_root = str(self.root)
-        roots = [{"path": main_root, "kind": "main", "camera": ""}]
+        roots = [{"path": main_root, "kind": "main", "camera": "", "archive": False}]
         for ent in self._active_linked_roots():
-            roots.append({"path": ent["path"], "kind": "linked", "camera": ent.get("camera", "")})
+            roots.append({"path": ent["path"], "kind": "linked", "camera": ent.get("camera", ""),
+                          "archive": bool(ent.get("archive"))})
         return {
             "root": main_root,
             "roots": roots,
@@ -2164,18 +2179,81 @@ class Maintenance:
                 raise ValueError("迁移目标目录不在授权目录内")
             if not dir_writable(dest):
                 raise ValueError("迁移目标目录没有读写权限，请选择飞牛授权的可写文件夹")
-            root = getattr(self.app, "root", None)
-            if root and self.app._roots_overlap(root, dest):
-                raise ValueError("目标目录不能与当前录像目录相同或互相嵌套")
-            for ent in getattr(self.app, "linked_roots", []) or []:
-                if _norm_real(ent["path"]) == _norm_real(dest):
-                    continue
-                if self.app._roots_overlap(ent["path"], dest):
-                    raise ValueError("目标目录不能与已关联的录像目录互相嵌套")
+            reason = self._migration_dest_error(dest)
+            if reason:
+                raise ValueError(reason)
             m["dest"] = str(dest)
         else:
             m["dest"] = ""
         return merged
+
+    def _active_source_roots(self) -> list[str]:
+        """迁移源：主录像目录 + 用户添加的活动目录（不含迁移生成的归档目录）。"""
+        app = self.app
+        out: list[str] = []
+        seen: set[str] = set()
+        if app.root:
+            p = str(Path(app.root))
+            out.append(p)
+            seen.add(_norm_real(p))
+        for ent in app._active_linked_roots():
+            if ent.get("archive"):
+                continue
+            p = str(Path(ent["path"]))
+            k = _norm_real(p)
+            if k not in seen:
+                seen.add(k)
+                out.append(p)
+        return out
+
+    def _camera_conflict_folders(self) -> list[str]:
+        """实际存放录像的摄像头文件夹（不是外层的查看录像总目录）。"""
+        app = self.app
+        folders: dict[str, str] = {}
+        linked = {_norm_real(e["path"]): e for e in app._active_linked_roots()}
+        for key, ent in linked.items():
+            if ent.get("camera"):
+                folders[key] = ent["path"]
+        try:
+            segs = self._snapshot_segments()
+        except Exception:
+            segs = []
+        for seg in segs:
+            r = str(seg.root or app.root or "")
+            if not r:
+                continue
+            key = _norm_real(r)
+            ent = linked.get(key)
+            if ent and ent.get("camera"):
+                folders.setdefault(key, r)
+                continue
+            rootp = Path(r)
+            sub = str(seg.sub or "").replace("\\", "/")
+            if _is_single_camera_root(rootp) or "/" not in sub:
+                folders.setdefault(key, r)
+            else:
+                fp = rootp / sub.split("/")[0]
+                folders.setdefault(_norm_real(fp), str(fp))
+        for b in (app.camera_bindings or []):
+            p = str(b.get("path") or "").strip()
+            if p:
+                folders.setdefault(_norm_real(p), p)
+        return list(folders.values())
+
+    def _migration_dest_error(self, dest) -> str:
+        dest = Path(dest)
+        if self.app.root and _norm_real(dest) == _norm_real(self.app.root):
+            return "目标目录不能就是录像目录本身，请选择录像目录下的子文件夹"
+        for ent in self.app._active_linked_roots():
+            if _norm_real(dest) == _norm_real(ent["path"]):
+                # 已归档目录允许继续往里归档新文件
+                if ent.get("archive"):
+                    return ""
+                return "目标目录不能就是活动录像目录本身，请选择活动录像目录下的子文件夹"
+        for folder in self._camera_conflict_folders():
+            if self.app._roots_overlap(dest, folder):
+                return f"目标目录不能与摄像头文件夹相同或互相嵌套：{folder}"
+        return ""
 
     def _copy_cfg(self, cfg: dict) -> dict:
         return {k: dict(v) for k, v in cfg.items()}
@@ -2635,17 +2713,9 @@ class Maintenance:
                 raise ValueError("迁移目标目录不在授权目录内")
             if not dir_writable(dest):
                 raise ValueError("迁移目标目录没有读写权限，请选择飞牛授权的可写文件夹")
-            if self.app._roots_overlap(root, dest):
-                raise ValueError("目标目录不能与当前录像目录相同或互相嵌套")
-            dest_key = os.path.normcase(os.path.abspath(str(dest)))
-            for ent in self.app.linked_roots:
-                try:
-                    if os.path.normcase(os.path.abspath(str(ent["path"]))) == dest_key:
-                        continue  # 目标目录已是归档目录：继续把活动目录里的新文件归档进去
-                    if self.app._roots_overlap(ent["path"], dest):
-                        raise ValueError("目标目录与已关联的录像目录互相嵌套，不能迁移")
-                except (KeyError, TypeError):
-                    continue
+            reason = self._migration_dest_error(dest)
+            if reason:
+                raise ValueError(reason)
             merge = str(tcfg.get("merge") or "none").lower()
             if merge == "hourly" and not FFMPEG:
                 raise ValueError("未找到 ffmpeg，无法按小时合并迁移")
@@ -2653,11 +2723,12 @@ class Maintenance:
             name_tpl = tcfg["name_template"]
             active_cutoff = now - 120
             skipped_recent = 0
-            root_key = os.path.normcase(os.path.abspath(str(root)))
+            source_roots = self._active_source_roots()
+            source_keys = {os.path.normcase(os.path.abspath(str(p))) for p in source_roots}
             raw_items: list[dict] = []
             for seg in segs:
-                # 只迁移主（活动）目录里的文件；已关联的归档目录不再重复迁移
-                if os.path.normcase(os.path.abspath(seg.root or "")) != root_key:
+                # 迁移所有活动目录里的当前摄像头文件；已归档目录和迁移目标目录不再重复迁移
+                if os.path.normcase(os.path.abspath(seg.root or "")) not in source_keys:
                     continue
                 try:
                     st = os.stat(seg.path)
@@ -2727,7 +2798,8 @@ class Maintenance:
             summary = {
                 "files": len(items), "bytes": total, "conflicts": conflicts,
                 "outputs": len(group_list),
-                "dest": str(dest), "source": str(root),
+                "dest": str(dest), "source": "、".join(source_roots),
+                "sources": source_roots, "source_root": str(root),
                 "dir_template": dir_tpl, "name_template": name_tpl,
                 "layout": f"{dir_tpl}/{name_tpl}.mp4",
                 "merge": merge, "skipped_recent": skipped_recent,
@@ -2737,6 +2809,7 @@ class Maintenance:
         return {
             "id": uuid.uuid4().hex[:12], "task": task, "created": now,
             "expires": now + self.PLAN_TTL, "root": str(root),
+            "roots": source_roots if task == "migrate" else [str(root)],
             "camera": cam, "params": tcfg, "summary": summary, "items": items,
             "groups": groups, "scheduled": scheduled,
         }
@@ -3506,6 +3579,7 @@ class Maintenance:
     def _run_migrate(self, plan: dict, job: dict):
         root = Path(plan["root"])
         dest = Path(plan["summary"]["dest"])
+        source_roots = [str(x) for x in (plan.get("roots") or plan["summary"].get("sources") or [root])]
         items = plan["items"]
         groups = plan.get("groups") or []
         merge = str(plan["summary"].get("merge") or "none")
@@ -3530,6 +3604,7 @@ class Maintenance:
             for e in (self.app.linked_roots or [])
         )
         manifest = {"id": run_id, "created": int(time.time()), "source_root": str(root),
+                    "source_roots": source_roots,
                     "dest_root": str(dest), "status": "running", "ops": [], "error": "",
                     "camera": camera, "merge": merge,
                     "dir_template": plan["summary"].get("dir_template", ""),
@@ -3553,7 +3628,7 @@ class Maintenance:
                     raise RuntimeError(f"目标文件已存在：{group['dest_rel']}")
                 snaps = []
                 for it, src in zip(group["sources"], srcs):
-                    if not _path_under(src, root) or not src.is_file():
+                    if not any(_path_under(src, sr) for sr in source_roots) or not src.is_file():
                         raise RuntimeError(f"源文件不存在：{it['rel']}")
                     st = src.stat()
                     if st.st_size != it["size"] or st.st_mtime_ns != it["mtime_ns"]:
@@ -3712,14 +3787,16 @@ class Maintenance:
                 (root / WORK_DIR).rmdir()
             except OSError:
                 pass
-            self._prune_empty_dirs(root)
+            for sr in source_roots:
+                self._prune_empty_dirs(Path(sr))
             # 不切换当前主目录：摄像头继续往原目录写，新目录作为归档目录关联进来，
             # 两个目录里同名顶层摄像头文件夹会合并到同一条时间轴。
+            # 如果目标目录位于某个活动目录内部，会作为固定归属当前摄像头的归档目录关联。
             if already_linked:
                 # 目标目录之前已经关联为归档目录，无需重复关联，只刷新索引
                 self._rescan(root)
             else:
-                self.app.link_root(dest, wait=True)
+                self.app.link_root(dest, camera=camera, wait=True, archive=True)
             manifest["linked"] = True
             manifest["status"] = "done"
             manifest["finished"] = int(time.time())
@@ -3763,7 +3840,7 @@ class Maintenance:
                 except OSError as e:
                     rb_errors.append(f"{orig}: {e}")
             if plain_ops:
-                rb_errors += self._rollback_ops(plain_ops, root)
+                rb_errors += self._rollback_ops(plain_ops, source_roots)
             if backup_root.exists():
                 shutil.rmtree(backup_root, ignore_errors=True)
             manifest["status"] = "rolled_back" if not rb_errors else "rollback_failed"
@@ -3780,9 +3857,11 @@ class Maintenance:
                 raise _MaintCancelled()
             raise
 
-    def _rollback_ops(self, ops: list[dict], root: Path) -> list[str]:
+    def _rollback_ops(self, ops: list[dict], roots) -> list[str]:
         """把已迁移的文件按逆序复制回原位置，校验 SHA-256 后删除目标文件。"""
         errors: list[str] = []
+        if isinstance(roots, (str, Path)):
+            roots = [roots]
         for op in reversed(ops):
             try:
                 src = Path(op["dst"])
@@ -3800,8 +3879,11 @@ class Maintenance:
                 src.unlink()
             except Exception as exc:
                 errors.append(f"{op.get('rel', '?')}: {exc}")
-        self._prune_empty_dirs(Path(self.app.root) if self.app.root else root)
-        self._prune_empty_dirs(root)
+        if self.app.root:
+            self._prune_empty_dirs(Path(self.app.root))
+        for r in roots:
+            if r:
+                self._prune_empty_dirs(Path(r))
         return errors
 
     def rollback_migration(self, run_id: str) -> dict:
@@ -3861,8 +3943,11 @@ class Maintenance:
                 done += 1
                 self._job_update(done=i + 1, bytes_done=base_done + int(op.get("size") or 0))
             source_root = Path(manifest["source_root"])
+            source_roots = manifest.get("source_roots") or [str(source_root)]
             dest_root = Path(manifest["dest_root"])
             self._rewrite_compressed_ops(ops, reverse=True)
+            for sr in source_roots:
+                self._prune_empty_dirs(Path(sr))
             self._prune_empty_dirs(dest_root)
             manifest["status"] = "rolled_back"
             manifest["rollback_finished"] = int(time.time())

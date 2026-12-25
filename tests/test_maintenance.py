@@ -331,20 +331,78 @@ class MaintenanceTest(unittest.TestCase):
         self.assertEqual(self.app.status()["linked_roots"], [])
         self.assertEqual(len(self.app.index.day_segments("2023-11-15")), before)
 
-    def test_link_root_rejects_nested_or_unwritable_folder(self):
-        with self.assertRaises(ValueError):
-            self.app.link_root(self.root / "客厅", wait=True)
+    def test_link_root_allows_nested_and_migration_rejects_bad_dest(self):
+        # 允许把查看目录里的某个摄像头文件夹再单独添加为活动目录；扫描时不能重复计入
+        before_files = self.app.index.stats()["files"]
+        self.app.link_root(self.root / "客厅", wait=True)
+        self.assertEqual(self.app.index.stats()["files"], before_files)
+        self.app.unlink_root(self.root / "客厅", wait=True)
+        self.assertEqual(self.app.index.stats()["files"], before_files)
+        # 只读目录可以作为查看用的活动目录，但不能作为迁移目标
         other = self.base / "readonly"
         other.mkdir()
         old_env = os.environ.get("CAM_ALLOWED_ROOTS", "")
         os.environ["CAM_ALLOWED_ROOTS"] = old_env + os.pathsep + str(other)
         try:
             with mock.patch.object(server, "dir_writable", return_value=False):
-                with self.assertRaises(PermissionError):
-                    self.app.link_root(other, wait=True)
+                self.app.link_root(other, wait=True)
+                self.app.unlink_root(other, wait=True)
             with mock.patch.object(server, "dir_writable", return_value=False):
                 with self.assertRaises(ValueError):
                     self.mt.update_config({"migrate": {"dest": str(other)}})
+        finally:
+            os.environ["CAM_ALLOWED_ROOTS"] = old_env
+
+    def test_migration_allows_sibling_destination_inside_view_root(self):
+        # 查看目录 /root 下有摄像头文件夹 客厅、卧室；目标 /root/北辰 与它们同级，不算嵌套
+        dest = self.root / "北辰"
+        dest.mkdir()
+        self.mt.update_config({"migrate": {"dest": str(dest)}}, camera="客厅")
+        plan = self.mt.preview("migrate", camera="客厅")
+        self.assertEqual(plan["summary"]["files"], 2)
+        self.assertEqual(plan["summary"]["conflicts"], 0)
+        self.mt.start_run("migrate", plan["id"])
+        self.wait_idle()
+        self.assertEqual(self.mt.history[0]["status"], "done")
+        # 目标目录作为归档目录关联，并固定归属到当前摄像头（不会多出“北辰”这个摄像头）
+        segs = self.app.index.day_segments("2023-11-15")
+        liv = [s for s in segs if s.cam == "客厅"]
+        self.assertEqual(len(liv), 1)
+        self.assertIn("北辰", liv[0].path)
+        self.assertFalse(any(s.cam == "北辰" for s in segs))
+        # 卧室里的文件不受影响
+        self.assertTrue(self.old2.exists())
+        self.assertEqual(self.app.index.stats()["files"], 3)
+        st = self.mt.api_state()
+        rec = st["migrations"][0]
+        self.assertTrue(rec["can_rollback"])
+        self.mt.rollback_migration(rec["id"])
+        self.wait_idle()
+        self.assertTrue(self.old1.exists())
+        self.assertTrue(self.recent.exists())
+        self.assertEqual(self.app.index.stats()["files"], 3)
+
+    def test_migration_can_source_multiple_active_roots(self):
+        active2 = self.base / "active2"
+        (active2 / "客厅").mkdir(parents=True)
+        extra = active2 / "客厅" / "2M0S_1700000200.mp4"
+        extra.write_bytes(b"e" * 2048)
+        os.utime(extra, (1700000200, 1700000200))
+        old_env = os.environ.get("CAM_ALLOWED_ROOTS", "")
+        os.environ["CAM_ALLOWED_ROOTS"] = old_env + os.pathsep + str(active2)
+        try:
+            self.app.link_root(active2, wait=True)
+            self.mt.update_config({"migrate": {"dest": str(self.dest)}}, camera="客厅")
+            plan = self.mt.preview("migrate", camera="客厅")
+            self.assertEqual(plan["summary"]["files"], 3)
+            self.mt.start_run("migrate", plan["id"])
+            self.wait_idle()
+            self.assertEqual(self.mt.history[0]["status"], "done")
+            self.assertFalse(extra.exists())
+            self.assertEqual(len(self.app.status()["linked_roots"]), 2)
+            # 迁移生成的归档目录再次预览不会重复搬走归档文件
+            plan2 = self.mt.preview("migrate", camera="客厅")
+            self.assertEqual(plan2["summary"]["files"], 0)
         finally:
             os.environ["CAM_ALLOWED_ROOTS"] = old_env
 

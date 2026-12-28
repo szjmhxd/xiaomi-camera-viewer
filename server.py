@@ -47,7 +47,7 @@ from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-VERSION = "2.2.2"
+VERSION = "2.2.3"
 
 
 def base_path() -> str:
@@ -826,6 +826,78 @@ def build_log_export(app) -> tuple[str, str]:
     return "\n".join(body) + "\n", filename
 
 
+# ffmpeg 中常见的硬件解码器命名后缀（Rockchip RKMPP、V4L2 M2M、NVIDIA、Intel 等）
+HW_DECODER_SUFFIX_RE = re.compile(
+    r"(?:_rkmpp|_v4l2m2m|_cuvid|_qsv|_vaapi|_vdpau|_mediacodec|_videotoolbox|"
+    r"_dxva2|_d3d11va|_d3d12va|_amf|_mmal|_omx|_vulkan)$", re.I)
+HW_DECODER_LINE_RE = re.compile(r"^\s*V[.A-Z]{5}\s+(\S+)(?:\s|$)")
+
+
+def probe_ffmpeg_hw_decoders(ffmpeg: str | None = None, timeout: float = 6.0) -> dict:
+    """探测当前 ffmpeg 编译内置的硬件解码能力（用于诊断包，不改变运行时解码路径）。
+
+    返回 -hwaccels 支持的加速方式（如 vaapi / qsv / rkmpp）和 -decoders 中带硬件后缀的解码器
+    （如 h264_rkmpp / h264_v4l2m2m）。这里只反映 ffmpeg 本身支持什么，设备与驱动是否真正可用
+    还需结合运行环境判断。
+    """
+    exe = FFMPEG if ffmpeg is None else ffmpeg
+    result = {"available": False, "hwaccels": [], "decoders": [], "error": ""}
+    if not exe:
+        result["error"] = "未找到 ffmpeg"
+        return result
+
+    def run(args: list[str]):
+        return subprocess.run(
+            [exe, "-hide_banner", *args], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            encoding="utf-8", errors="replace", creationflags=CREATE_NO_WINDOW, timeout=timeout)
+
+    errors = []
+    try:
+        r = run(["-hwaccels"])
+        if r.returncode == 0:
+            lines = (r.stdout or "").splitlines()
+            started = False
+            for line in lines:
+                s = line.strip()
+                if "Hardware acceleration methods" in s:
+                    started = True
+                    continue
+                if not started or not s:
+                    continue
+                if re.fullmatch(r"[A-Za-z0-9_+-]+", s) and s not in result["hwaccels"]:
+                    result["hwaccels"].append(s)
+        else:
+            errors.append(f"ffmpeg -hwaccels 退出码 {r.returncode}")
+    except (OSError, subprocess.SubprocessError) as exc:
+        errors.append(f"-hwaccels 执行失败：{type(exc).__name__}")
+
+    try:
+        r = run(["-decoders"])
+        if r.returncode == 0:
+            in_list = False
+            for line in (r.stdout or "").splitlines():
+                if line.strip() == "------":
+                    in_list = True
+                    continue
+                if not in_list:
+                    continue
+                m = HW_DECODER_LINE_RE.match(line)
+                if not m:
+                    continue
+                name = m.group(1)
+                if HW_DECODER_SUFFIX_RE.search(name) and name not in result["decoders"]:
+                    result["decoders"].append(name)
+        else:
+            errors.append(f"ffmpeg -decoders 退出码 {r.returncode}")
+    except (OSError, subprocess.SubprocessError) as exc:
+        errors.append(f"-decoders 执行失败：{type(exc).__name__}")
+
+    result["available"] = bool(result["hwaccels"] or result["decoders"])
+    if errors and not result["available"]:
+        result["error"] = "；".join(errors)
+    return result
+
+
 def build_diagnostics_export(app) -> tuple[dict, str]:
     """生成可直接分析问题的诊断包：完整配置 + 运行环境 + 原始日志（仅隐藏密钥）。"""
     now = datetime.now()
@@ -839,6 +911,7 @@ def build_diagnostics_export(app) -> tuple[dict, str]:
         "python": platform.python_version(),
         "ffmpeg": FFMPEG,
         "ffprobe": FFPROBE,
+        "ffmpeg_hw_decoders": probe_ffmpeg_hw_decoders(FFMPEG),
         "cache_dir": str(app.cache_dir),
         "export_dir": str(getattr(getattr(app, "exports", None), "dir", "")),
         "free_bytes_cache": free_bytes(Path(app.cache_dir)),

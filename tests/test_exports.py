@@ -348,6 +348,57 @@ class ExportsTest(unittest.TestCase):
         self.assertFalse(part.exists())
         self.assertFalse((self.em.dir / ".part-abc.mp4").exists())
 
+    # -- 诊断包：ffmpeg 硬件解码能力探测 ------------------------------------
+    def test_probe_ffmpeg_hw_decoders_parses_hwaccels_and_decoders(self):
+        outs = {
+            "-hwaccels": (
+                "Hardware acceleration methods:\n"
+                "vaapi\n"
+                "qsv\n"
+                "cuda\n"
+                "rkmpp\n"
+            ),
+            "-decoders": (
+                "Decoders:\n"
+                " V..... = Video\n"
+                " ------ \n"
+                " V....D h264                 H.264 / AVC\n"
+                " V....D h264_rkmpp           Rockchip MPP H264 decoder\n"
+                " V....D hevc_rkmpp           Rockchip MPP HEVC decoder\n"
+                " V....D h264_v4l2m2m         V4L2 mem2mem H264 decoder\n"
+                " V....D hevc_qsv             Intel QSV HEVC decoder\n"
+                " A....D aac                  AAC decoder\n"
+                " V....D hevc_cuvid           Nvidia CUVID HEVC decoder\n"
+            ),
+        }
+        calls = []
+
+        def fake_run(cmd, **kwargs):
+            calls.append(cmd)
+            key = cmd[2]
+            return mock.Mock(returncode=0, stdout=outs[key], stderr="")
+
+        with mock.patch.object(server.subprocess, "run", side_effect=fake_run):
+            info = server.probe_ffmpeg_hw_decoders("ffmpeg-test")
+        self.assertTrue(info["available"])
+        self.assertEqual(info["error"], "")
+        self.assertEqual(info["hwaccels"], ["vaapi", "qsv", "cuda", "rkmpp"])
+        self.assertEqual(info["decoders"], [
+            "h264_rkmpp", "hevc_rkmpp", "h264_v4l2m2m", "hevc_qsv", "hevc_cuvid"])
+        self.assertEqual(calls[0], ["ffmpeg-test", "-hide_banner", "-hwaccels"])
+        self.assertEqual(calls[1], ["ffmpeg-test", "-hide_banner", "-decoders"])
+
+        with mock.patch.object(server.subprocess, "run", side_effect=OSError("boom")):
+            info = server.probe_ffmpeg_hw_decoders("ffmpeg-bad")
+        self.assertFalse(info["available"])
+        self.assertEqual(info["hwaccels"], [])
+        self.assertEqual(info["decoders"], [])
+        self.assertIn("失败", info["error"])
+
+        info = server.probe_ffmpeg_hw_decoders("")
+        self.assertFalse(info["available"])
+        self.assertIn("未找到 ffmpeg", info["error"])
+
     # -- 失败导出记录重试 ---------------------------------------------------
     def test_retry_failed_export_record(self):
         with mock.patch.object(server, "FFMPEG", "ffmpeg"), \
@@ -500,6 +551,11 @@ class ExportsTest(unittest.TestCase):
         self.assertEqual(diag["formatVersion"], 1)
         self.assertIn("runtime", diag)
         self.assertIn("ffmpeg", diag["runtime"])
+        hwdec = diag["runtime"].get("ffmpeg_hw_decoders")
+        self.assertIsInstance(hwdec, dict)
+        self.assertIn("available", hwdec)
+        self.assertIsInstance(hwdec["hwaccels"], list)
+        self.assertIsInstance(hwdec["decoders"], list)
         self.assertIn("config", diag)
         self.assertEqual(diag["config"]["root"], str(self.root))
         self.assertEqual(diag["config"]["export"]["keep_days"], 3)

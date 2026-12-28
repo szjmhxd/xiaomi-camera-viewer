@@ -4494,7 +4494,7 @@
     stMsg("正在生成诊断包（含配置与详细日志）…");
     try {
       await stDownload("/api/diagnostics/export", "cam-viewer-diagnostics.json");
-      stMsg("已导出诊断包：包含完整配置、运行环境与原始日志，仅隐藏令牌/密码等密钥字段；仍含本地路径等，请勿公开分享。", "ok");
+      stMsg("已导出诊断包：包含完整配置、运行环境、ffmpeg 硬件解码器列表与原始日志，仅隐藏令牌/密码等密钥字段；仍含本地路径等。如问题仍存在，请到 GitHub Issues 反馈并附上诊断包（上传前请确认可公开或自行打码）。", "ok");
     } catch (e) {
       stMsg(`导出诊断包失败：${e.message}`, "err");
     } finally {

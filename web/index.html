@@ -731,12 +731,13 @@
                 <path d="M12 3 5 6v5c0 4.4 2.9 8.4 7 10 4.1-1.6 7-5.6 7-10V6l-7-3Z"/>
                 <path d="m9 12 2 2 4-4"/>
               </svg>
-              <p id="stLogNotice"><strong>界面与普通导出日志已脱敏</strong>：自动隐藏目录路径、用户名、主机名、IP/MAC、邮箱、摄像头名称与令牌等。若要把问题交给他人分析，请点「导出诊断包（含配置）」，其中包含完整配置、运行环境、原始日志与 ffmpeg 报错详情，仅隐藏令牌/密码等密钥字段；仍含本地路径等，请勿公开分享。</p>
+              <p id="stLogNotice"><strong>界面与普通导出日志已脱敏</strong>：自动隐藏目录路径、用户名、主机名、IP/MAC、邮箱、摄像头名称与令牌等。若要把问题交给开发者分析，请点「导出诊断包（含配置）」，其中包含完整配置、运行环境、ffmpeg 硬件解码器列表、原始日志与报错详情，仅隐藏令牌/密码等密钥字段。遇到问题时可在 <strong>GitHub Issues</strong> 反馈并附上诊断包；诊断包仍含本地路径与摄像头名称，上传前请确认可公开或自行打码。</p>
             </div>
             <div class="st-actions st-log-actions">
               <button class="pill" id="stLogsRefresh" type="button">刷新日志</button>
               <button class="pill" id="stLogsExport" type="button">导出脱敏日志</button>
               <button class="pill st-btn-accent" id="stLogsDiag" type="button">导出诊断包（含配置）</button>
+              <a class="pill" id="stLogsIssue" href="https://github.com/szjmhxd/xiaomi-camera-viewer/issues/new" target="_blank" rel="noopener">反馈问题（GitHub）</a>
             </div>
             <p class="st-log-meta" id="stLogsMeta">正在读取日志…</p>
             <div class="log-shell" id="stLogShell">
@@ -1001,7 +1002,7 @@
               <li><b>导出视频卡片</b>：设置导出文件保留天数（默认 3 天，范围 1–30 天），查看当前导出记录摘要，并可直接打开导出视频弹窗。</li>
               <li><b>重置配置</b>：恢复默认设置，<b>不会删除磁盘上的录像、缓存、日志、已生成导出文件、定时任务历史与压缩统计</b>；扫描或定时任务运行期间无法重置。</li>
               <li><b>日志 tab</b>：左侧按级别（全部 / 错误 / 警告 / 信息）和关键词筛选，右侧查看完整日志内容；窄屏下点击日志进入详情并可返回列表。</li>
-              <li><b>导出脱敏日志</b>：界面和普通日志导出会自动隐藏目录路径、摄像头名称、IP、令牌等。需要分析问题时请用<b>导出诊断包（含配置）</b>：包含完整配置、运行环境、导出/定时任务状态与原始日志，仅隐藏令牌、密码等密钥字段；仍含本地路径等信息，请勿公开分享。</li>
+              <li><b>导出脱敏日志</b>：界面和普通日志导出会自动隐藏目录路径、摄像头名称、IP、令牌等。需要分析问题时请用<b>导出诊断包（含配置）</b>：包含完整配置、运行环境、ffmpeg 硬件解码器列表、导出/定时任务状态与原始日志，仅隐藏令牌、密码等密钥字段；仍含本地路径等信息，如需公开到 GitHub Issues 请先确认或自行打码。</li>
             </ul>
           </div>
         </section>

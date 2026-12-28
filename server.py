@@ -47,7 +47,7 @@ from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-VERSION = "2.2.3"
+VERSION = "2.2.4"
 
 
 def base_path() -> str:
@@ -1517,6 +1517,13 @@ class Encoder:
         self._state_lock = threading.Lock()
         self._sem = threading.Semaphore(max(1, min(3, (os.cpu_count() or 2) // 2)))
         self.logs = None
+        # 自动探测并选择硬件解码器（按 ffmpeg 编译能力探测，失败自动回退下一种/软解）
+        self._decoder_lock = threading.RLock()
+        self._hwdec_info: dict | None = None
+        self._failed_decoders: set[str] = set()
+        self._preferred_decoder = ""
+        self._last_decoder = ""
+        self._codec_cache: dict[str, str] = {}
 
         self.mode = self._normalize_mode(mode)
         self.device = self._pick_render_device()
@@ -1630,6 +1637,10 @@ class Encoder:
             raise ValueError("不支持的转码方式")
         if m in ENCODER_HW_ORDER:
             self.availability[m] = self._probe_mode(m)
+        with self._decoder_lock:
+            self._failed_decoders.clear()
+            self._preferred_decoder = ""
+            self._last_decoder = ""
         with self._state_lock:
             self.mode = m
             self.active, self.fallback_reason = self._resolve()
@@ -1661,6 +1672,12 @@ class Encoder:
             device = self.device
         elif active == "nvenc":
             device = "NVIDIA GPU"
+        with self._decoder_lock:
+            preferred = self._preferred_decoder
+            last = self._last_decoder
+            failed = sorted(self._failed_decoders)
+        candidates = self.decode_candidates(None) if self.hwdecode else ["software"]
+        decode_active = last or ("auto" if any(c != "software" for c in candidates) else "software")
         return {
             "height": self.height,
             "fps": self.fps,
@@ -1670,8 +1687,16 @@ class Encoder:
             "active": active,
             "activeLabel": ENCODER_LABELS.get(active, active),
             "hardware": active != "cpu",
-            "hwdecode": bool(self.hwdecode and active in ENCODER_HW_ORDER),
+            "hwdecode": bool(self.hwdecode and (
+                active in ENCODER_HW_ORDER or (last and last != "software"))),
             "hwdecodeEnabled": self.hwdecode,
+            "decode": {
+                "enabled": bool(self.hwdecode),
+                "active": decode_active,
+                "preferred": preferred,
+                "candidates": candidates,
+                "failed": failed,
+            },
             "fallback": bool(reason),
             "fallbackReason": reason,
             "device": device,
@@ -1749,17 +1774,181 @@ class Encoder:
             return ["-hwaccel", "qsv"]
         return ["-hwaccel", "cuda"]
 
+    def _decoder_args(self, decoder: str | None) -> list[str]:
+        """把解码器候选名转成输入侧参数（放在 -i 之前）。"""
+        dec = str(decoder or "").strip()
+        if not dec or dec == "software":
+            return []
+        if dec == "vaapi":
+            args = ["-hwaccel", "vaapi"]
+            if self.device:
+                args += ["-hwaccel_device", self.device]
+            return args
+        if dec == "qsv":
+            return ["-hwaccel", "qsv"]
+        if dec == "cuda":
+            return ["-hwaccel", "cuda"]
+        # RKMPP / V4L2-M2M / QSV/CUVID 等具名硬件解码器
+        return ["-c:v", dec]
+
+    def _get_hwdec_info(self) -> dict:
+        with self._decoder_lock:
+            if self._hwdec_info is None:
+                self._hwdec_info = probe_ffmpeg_hw_decoders(FFMPEG)
+            return self._hwdec_info
+
+    def _video_codec(self, src: str | None) -> str:
+        """读取源视频编码名（h264/hevc 等），用于只尝试匹配的硬件解码器；结果按源缓存。"""
+        if not src:
+            return ""
+        with self._decoder_lock:
+            hit = self._codec_cache.get(src)
+            if hit is not None:
+                return hit
+        codec = ""
+        if FFPROBE:
+            try:
+                r = subprocess.run(
+                    [FFPROBE, "-v", "error", "-select_streams", "v:0",
+                     "-show_entries", "stream=codec_name",
+                     "-of", "default=nw=1:nk=1", src],
+                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                    encoding="utf-8", errors="replace",
+                    creationflags=CREATE_NO_WINDOW, timeout=8)
+                if r.returncode == 0:
+                    lines = [ln.strip().lower() for ln in (r.stdout or "").splitlines() if ln.strip()]
+                    codec = lines[0] if lines else ""
+            except (OSError, subprocess.SubprocessError):
+                codec = ""
+        with self._decoder_lock:
+            if len(self._codec_cache) >= 4096:
+                self._codec_cache.clear()
+            self._codec_cache[src] = codec
+        return codec
+
+    @staticmethod
+    def _decoder_matches_codec(decoder: str, codec: str) -> bool:
+        if not codec:
+            return True
+        prefix = {"mpeg2video": "mpeg2"}.get(codec, codec)
+        return decoder.lower().startswith(prefix + "_")
+
+    def _decoder_fail_key(self, codec: str, decoder: str) -> str:
+        if decoder in ("vaapi", "qsv", "cuda"):
+            return f"*:{decoder}"
+        return f"{codec or '*'}:{decoder}"
+
+    def _is_decoder_failed(self, codec: str, decoder: str) -> bool:
+        key = self._decoder_fail_key(codec, decoder)
+        with self._decoder_lock:
+            if key in self._failed_decoders:
+                return True
+            if not codec:
+                suffix = ":" + decoder
+                return any(k.endswith(suffix) for k in self._failed_decoders)
+            return False
+
+    def decode_candidates(self, src: str | None = None, codec: str | None = None) -> list[str]:
+        """自动探测可用解码方式并按优先级排列，最后一定回退到软件解码。
+
+        顺序：上次成功的解码器 > 当前硬件编码器对应的 hwaccel > ffmpeg 支持的其他 hwaccel
+        > 按源编码过滤的具名硬件解码器（优先 Rockchip RKMPP、V4L2-M2M，其次 QSV/CUVID 等）
+        > software。设备/驱动不可用的候选会在首次失败后记住并跳过。
+        """
+        if not self.hwdecode:
+            return ["software"]
+        if codec is None and src:
+            codec = self._video_codec(src)
+        codec = str(codec or "").strip().lower()
+        info = self._get_hwdec_info()
+        hwaccels = [str(x).strip().lower() for x in (info.get("hwaccels") or []) if str(x).strip()]
+        decoders = [str(x).strip() for x in (info.get("decoders") or []) if str(x).strip()]
+        out: list[str] = []
+
+        def add(cand: str) -> None:
+            if not cand or cand == "software" or cand in out:
+                return
+            if self._is_decoder_failed(codec, cand):
+                return
+            out.append(cand)
+
+        with self._decoder_lock:
+            pref = self._preferred_decoder
+        if pref:
+            add(pref)
+        active_alias = {"vaapi": "vaapi", "qsv": "qsv", "nvenc": "cuda"}.get(self.active, "")
+        if active_alias and active_alias in hwaccels:
+            add(active_alias)
+        for acc in ("vaapi", "qsv", "cuda"):
+            if acc in hwaccels:
+                add(acc)
+        covered_backends = set()
+        for acc in out:
+            if acc == "qsv":
+                covered_backends.add("_qsv")
+            elif acc == "cuda":
+                covered_backends.add("_cuvid")
+            elif acc == "vaapi":
+                covered_backends.add("_vaapi")
+        suffix_order = ("_rkmpp", "_v4l2m2m", "_qsv", "_cuvid", "_vaapi",
+                        "_mediacodec", "_videotoolbox", "_amf", "_vdpau",
+                        "_dxva2", "_d3d11va", "_d3d12va")
+        for suffix in suffix_order:
+            if suffix in covered_backends:
+                continue
+            for name in decoders:
+                if name.lower().endswith(suffix) and self._decoder_matches_codec(name, codec):
+                    add(name)
+        out.append("software")
+        return out
+
+    def _note_decode_success(self, decoder: str | None) -> None:
+        dec = str(decoder or "software")
+        with self._decoder_lock:
+            old = self._last_decoder
+            self._last_decoder = dec
+            if dec != "software":
+                self._preferred_decoder = dec
+        if dec != "software" and old != dec:
+            self._log_event(
+                "info", f"自动选择硬件解码器 decoder={dec}（编码方式 {self.active}）")
+        elif dec == "software" and old not in ("", "software"):
+            self._log_event("info", "自动解码已回退为软件解码")
+
+    def _note_decode_failure(self, decoder: str | None, codec: str, reason: str = "") -> None:
+        dec = str(decoder or "software")
+        if dec == "software":
+            return
+        key = self._decoder_fail_key(codec, dec)
+        added = False
+        with self._decoder_lock:
+            if key not in self._failed_decoders:
+                self._failed_decoders.add(key)
+                added = True
+            if self._preferred_decoder == dec:
+                self._preferred_decoder = ""
+        if added:
+            tail = self._err_tail(reason, 300) or "首块输出为空或进程提前退出"
+            self._log_event(
+                "warn",
+                f"硬件解码候选不可用 decoder={dec} codec={codec or '未知'}，"
+                f"自动尝试下一种解码方式：{tail}")
+
     def hw_attempts(self) -> list[bool]:
-        """解码尝试顺序：硬件编码模式下先试硬件解码，失败再回退软件解码。"""
+        """兼容旧调用的布尔尝试顺序；自动硬件解码见 decode_candidates()。"""
         if self.hwdecode and self.active in ENCODER_HW_ORDER:
             return [True, False]
         return [False]
 
     def _cmd(self, src: str, ss: float | None, dur: float | None,
-             hw: bool | None = None, height: int | None = None) -> list[str]:
+             hw: bool | None = None, height: int | None = None,
+             decoder: str | None = None) -> list[str]:
         mode = self.active
         cmd = self.ffmpeg_head(mode)
-        cmd += self.decode_args(mode, hw)
+        if decoder is not None:
+            cmd += self._decoder_args(decoder)
+        else:
+            cmd += self.decode_args(mode, hw)
         if ss and ss > 0:
             cmd += ["-ss", f"{ss:.3f}"]
         cmd += ["-i", src]
@@ -1771,9 +1960,10 @@ class Encoder:
         return cmd
 
     def stream(self, src: str, ss: float | None, dur: float | None,
-               hw: bool | None = None, height: int | None = None) -> subprocess.Popen:
+               hw: bool | None = None, height: int | None = None,
+               decoder: str | None = None) -> subprocess.Popen:
         """fMP4 流式输出，首字节约 1 秒，用于立即起播。"""
-        cmd = self._cmd(src, ss, dur, hw=hw, height=height)
+        cmd = self._cmd(src, ss, dur, hw=hw, height=height, decoder=decoder)
         cmd += ["-movflags", "frag_keyframe+empty_moov+default_base_moof",
                 "-f", "mp4", "pipe:1"]
         return subprocess.Popen(
@@ -1794,32 +1984,57 @@ class Encoder:
             return reader(n)
         return stream.read(n)
 
+    def _read_first_chunk(self, proc, n: int = 16384, timeout: float = 10.0) -> bytes:
+        """带超时读取首块，避免未验证过的硬件解码器卡死拖住接口。"""
+        pipe = getattr(proc, "stdout", None)
+        if pipe is None:
+            return b""
+        box = {"data": b""}
+
+        def reader():
+            try:
+                box["data"] = self.read_chunk(pipe, n)
+            except (OSError, ValueError):
+                box["data"] = b""
+
+        th = threading.Thread(target=reader, daemon=True)
+        th.start()
+        th.join(timeout)
+        if th.is_alive():
+            return b""
+        return box["data"] or b""
+
     def open_stream(self, src: str, ss: float | None, dur: float | None,
                     height: int | None = None):
         """启动流式转码并预读第一块数据。
 
-        硬件解码失败通常会在输出任何字节前退出，这里在发送响应头之前就探测到，
-        自动退回软件解码重试，对浏览器完全透明。返回 (proc, first_chunk, used_hw)。
+        自动依次尝试探测到的硬件解码器，某个候选失败或无输出时自动换下一种，
+        最终回退软件解码；失败候选会记住并在后续请求中跳过。返回 (proc, first_chunk, used_hw)。
         """
-        last_hw: bool | None = None
-        for hw in self.hw_attempts():
-            proc = self.stream(src, ss, dur, hw=hw, height=height)
-            last_hw = hw
+        codec = self._video_codec(src) if self.hwdecode else ""
+        candidates = self.decode_candidates(src, codec) if self.hwdecode else ["software"]
+        last_dec = "software"
+        for dec in candidates:
+            last_dec = dec
+            proc = self.stream(src, ss, dur, height=height, decoder=dec)
             first = b""
             try:
                 if proc.stdout is not None:
-                    first = self.read_chunk(proc.stdout, 16384)
+                    first = self._read_first_chunk(proc, 16384, timeout=10.0)
             except (OSError, ValueError):
                 first = b""
             if first:
-                return proc, first, hw
+                self._note_decode_success(dec)
+                return proc, first, dec != "software"
             try:
                 if proc.poll() is None:
                     proc.kill()
                 proc.wait(timeout=3)
             except Exception:
                 pass
-        return None, b"", bool(last_hw)
+            if dec != "software":
+                self._note_decode_failure(dec, codec, "首块输出为空或进程提前退出")
+        return None, b"", last_dec != "software"
 
     def _log_event(self, level: str, message: str) -> None:
         logs = getattr(self, "logs", None)
@@ -1844,35 +2059,46 @@ class Encoder:
         if self.is_cached(sid):
             return out
         tmp = out.with_name(out.stem + f".{os.getpid()}.part")
+        codec = self._video_codec(src) if self.hwdecode else ""
+        candidates = self.decode_candidates(src, codec) if self.hwdecode else ["software"]
         with self._sem:
-            for hw in self.hw_attempts():
+            for dec in candidates:
                 tmp.unlink(missing_ok=True)
-                cmd = self._cmd(src, None, None, hw=hw) + [
+                cmd = self._cmd(src, None, None, decoder=dec) + [
                     "-movflags", "+faststart", "-f", "mp4", str(tmp)]
+                # 硬件解码尝试设置较短超时，异常时尽快回退下一种解码方式
+                attempt_timeout = 900 if dec == "software" else 180
                 try:
                     r = subprocess.run(cmd, stdout=subprocess.DEVNULL,
                                        stderr=subprocess.PIPE,
-                                       creationflags=CREATE_NO_WINDOW, timeout=900)
+                                       creationflags=CREATE_NO_WINDOW, timeout=attempt_timeout)
                 except subprocess.TimeoutExpired:
                     tmp.unlink(missing_ok=True)
-                    self._log_event("warn", f"转码缓存超时 sid={sid} mode={self.active} hw={hw} src={src}")
+                    if dec != "software":
+                        self._note_decode_failure(dec, codec, f"转码缓存超时 {attempt_timeout}s")
+                    self._log_event("warn", f"转码缓存超时 sid={sid} mode={self.active} decoder={dec} src={src}")
                     continue
                 except (OSError, subprocess.SubprocessError) as exc:
                     tmp.unlink(missing_ok=True)
-                    self._log_event("warn", f"转码缓存启动失败 sid={sid} mode={self.active} hw={hw}: {type(exc).__name__}: {exc}")
+                    if dec != "software":
+                        self._note_decode_failure(dec, codec, f"{type(exc).__name__}: {exc}")
+                    self._log_event("warn", f"转码缓存启动失败 sid={sid} mode={self.active} decoder={dec}: {type(exc).__name__}: {exc}")
                     continue
                 err = self._err_tail(r.stderr)
                 if r.returncode == 0 and mp4_cache_valid(tmp):
                     try:
                         tmp.replace(out)
+                        self._note_decode_success(dec)
                         self.enforce_limit()
                         return out
                     except OSError as exc:
                         self._log_event("warn", f"转码缓存写入失败 sid={sid}: {exc}")
                 # 转码/封装不完整（如硬件解码产出缺少 moov）时丢弃并尝试下一种解码方式
+                if dec != "software":
+                    self._note_decode_failure(dec, codec, f"rc={r.returncode} stderr={err or '(空)'}")
                 self._log_event(
                     "warn",
-                    f"转码缓存失败 sid={sid} mode={self.active} hw={hw} rc={r.returncode} "
+                    f"转码缓存失败 sid={sid} mode={self.active} decoder={dec} rc={r.returncode} "
                     f"valid={mp4_cache_valid(tmp)} src={src} stderr={err or '(空)'}")
                 tmp.unlink(missing_ok=True)
             return None

@@ -916,6 +916,7 @@ svg { display: block; }
 }
 .pill:hover { background: var(--fill-2); color: var(--txt); }
 .pill.on { background: var(--accent-dim); color: var(--accent-2); }
+a.pill { display: inline-flex; align-items: center; justify-content: center; text-decoration: none; }
 
 /* 弹窗里的主操作：实心强调色 */
 .fs-foot .pill.on,

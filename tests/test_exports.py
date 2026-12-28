@@ -556,6 +556,10 @@ class ExportsTest(unittest.TestCase):
         self.assertIn("available", hwdec)
         self.assertIsInstance(hwdec["hwaccels"], list)
         self.assertIsInstance(hwdec["decoders"], list)
+        enc_info = diag["runtime"]["encoder"]
+        self.assertIn("decode", enc_info)
+        self.assertIn("candidates", enc_info["decode"])
+        self.assertIn("failed", enc_info["decode"])
         self.assertIn("config", diag)
         self.assertEqual(diag["config"]["root"], str(self.root))
         self.assertEqual(diag["config"]["export"]["keep_days"], 3)

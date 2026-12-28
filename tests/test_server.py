@@ -163,6 +163,104 @@ class EncoderDecodeTest(unittest.TestCase):
         self.enc.hwdecode = False
         self.assertFalse(self.enc.info()["hwdecode"])
 
+    def test_rockchip_decode_candidates_priority_args_and_fallback_state(self):
+        hw = {
+            "available": True, "hwaccels": [], "error": "",
+            "decoders": ["h264_rkmpp", "hevc_rkmpp", "h264_v4l2m2m",
+                         "hevc_v4l2m2m", "h264_qsv", "hevc_qsv"],
+        }
+        self.enc.active = "cpu"
+        self.enc.hwdecode = True
+        with mock.patch.object(self.enc, "_get_hwdec_info", return_value=hw):
+            c = self.enc.decode_candidates("in.mp4", "h264")
+            self.assertEqual(c, ["h264_rkmpp", "h264_v4l2m2m", "h264_qsv", "software"])
+            self.assertEqual(self.enc.decode_candidates("in.mp4", "hevc"),
+                             ["hevc_rkmpp", "hevc_v4l2m2m", "hevc_qsv", "software"])
+            cmd = self.enc._cmd("in.mp4", 1.0, 5.0, decoder="h264_rkmpp")
+            dec_i, in_i = self._index(cmd, "-c:v", "-i")
+            self.assertLess(dec_i, in_i)
+            self.assertEqual(cmd[dec_i + 1], "h264_rkmpp")
+            self.assertIn("libx264", cmd)
+
+            self.enc._note_decode_failure("h264_rkmpp", "h264", "no /dev/mpp_service")
+            self.assertEqual(self.enc.decode_candidates("in.mp4", "h264"),
+                             ["h264_v4l2m2m", "h264_qsv", "software"])
+            self.assertIn("hevc_rkmpp", self.enc.decode_candidates("in.mp4", "hevc"))
+
+            self.enc._note_decode_success("h264_v4l2m2m")
+            self.assertEqual(self.enc.decode_candidates("in.mp4", "h264")[0], "h264_v4l2m2m")
+            info = self.enc.info()
+            self.assertEqual(info["decode"]["preferred"], "h264_v4l2m2m")
+            self.assertEqual(info["decode"]["active"], "h264_v4l2m2m")
+            self.assertIn("h264:h264_rkmpp", info["decode"]["failed"])
+            self.assertTrue(info["hwdecode"])
+
+        self.enc.hwdecode = False
+        self.assertEqual(self.enc.decode_candidates("in.mp4", "h264"), ["software"])
+
+    def test_open_stream_auto_selects_hw_then_falls_back_to_software(self):
+        hw = {"available": True, "hwaccels": [], "error": "",
+              "decoders": ["h264_rkmpp", "h264_v4l2m2m"]}
+
+        class Pipe:
+            def __init__(self, data):
+                self.data = data
+
+            def read1(self, n):
+                return self.data
+
+            def read(self, n):  # pragma: no cover
+                raise AssertionError("open_stream 必须用 read1 探测首块")
+
+        class Proc:
+            def __init__(self, data):
+                self.stdout = Pipe(data)
+
+            def poll(self):
+                return 0
+
+            def kill(self):
+                pass
+
+            def wait(self, timeout=None):
+                return 0
+
+        self.enc.active = "cpu"
+        self.enc.hwdecode = True
+        calls = []
+
+        def fake_stream(src, ss, dur, hw=None, height=None, decoder=None):
+            calls.append(decoder)
+            return Proc(b"fmp4" if decoder == "software" else b"")
+
+        with mock.patch.object(self.enc, "_get_hwdec_info", return_value=hw), \
+                mock.patch.object(self.enc, "_video_codec", return_value="h264"), \
+                mock.patch.object(self.enc, "stream", side_effect=fake_stream):
+            got, first, used_hw = self.enc.open_stream("in.mp4", 0.0, 5.0, height=360)
+            self.assertIsNotNone(got)
+            self.assertEqual(first, b"fmp4")
+            self.assertFalse(used_hw)
+            self.assertEqual(calls, ["h264_rkmpp", "h264_v4l2m2m", "software"])
+            # 失败的候选已记住，下一次直接从 software 开始
+            self.assertEqual(self.enc.decode_candidates("in.mp4", "h264"), ["software"])
+
+            calls.clear()
+            self.enc2 = server.Encoder(Path(self.tmp.name), mode="cpu")
+            self.enc2.active = "cpu"
+            self.enc2.hwdecode = True
+
+            def fake_stream_ok(src, ss, dur, hw=None, height=None, decoder=None):
+                calls.append(decoder)
+                return Proc(b"fmp4")
+
+            with mock.patch.object(self.enc2, "_get_hwdec_info", return_value=hw), \
+                    mock.patch.object(self.enc2, "_video_codec", return_value="h264"), \
+                    mock.patch.object(self.enc2, "stream", side_effect=fake_stream_ok):
+                got, first, used_hw = self.enc2.open_stream("in.mp4", 0.0, 5.0, height=360)
+                self.assertEqual(calls, ["h264_rkmpp"])
+                self.assertTrue(used_hw)
+                self.assertEqual(self.enc2.decode_candidates("in.mp4", "h264")[0], "h264_rkmpp")
+
     def test_cli_flags(self):
         p = server.build_parser()
         self.assertIsNone(p.parse_args([]).hwdecode)

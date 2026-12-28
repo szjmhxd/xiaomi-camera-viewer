@@ -30,6 +30,7 @@ import hashlib
 import json
 import os
 import platform
+import queue
 import re
 import shutil
 import socket
@@ -38,6 +39,7 @@ import subprocess
 import sys
 import threading
 import time
+import traceback
 import urllib.parse
 import uuid
 from collections import deque
@@ -504,18 +506,42 @@ def save_config(cache_dir: Path, data: dict) -> None:
         pass
 
 
+EXPORT_KEEP_DAYS_DEFAULT = 3
+EXPORT_KEEP_DAYS_MIN = 1
+EXPORT_KEEP_DAYS_MAX = 30
+EXPORT_MAX_RANGE_DAYS = 7
+EXPORT_MAX_SEGMENTS = 5000
+EXPORT_RECORD_LIMIT = 80
+
+
+def norm_export_keep_days(raw, default: int = EXPORT_KEEP_DAYS_DEFAULT) -> int:
+    """把导出文件保留天数规范化到 1~30 天；非法值回退默认值。"""
+    try:
+        n = int(float(raw))
+    except (TypeError, ValueError):
+        return int(default)
+    if n < EXPORT_KEEP_DAYS_MIN or n > EXPORT_KEEP_DAYS_MAX:
+        return int(default)
+    return n
+
+
 # ---- 应用日志：本地轮转保存，界面查看与导出前统一脱敏 ----
 
 LOG_DIR_NAME = "logs"
 LOG_FILE_NAME = "cam-viewer.log"
 LOG_MAX_BYTES = 2 * 1024 * 1024
 LOG_BACKUPS = 3
-LOG_MEMORY_LINES = 1000
-LOG_EXPORT_MAX_BYTES = 512 * 1024
-LOG_EXPORT_MAX_LINES = 2000
+LOG_MEMORY_LINES = 1500
+LOG_EXPORT_MAX_BYTES = 2 * 1024 * 1024
+LOG_EXPORT_MAX_LINES = 5000
 LOG_REDACT_NOTICE = (
-    "日志在界面查看和导出时都会自动脱敏：隐藏目录路径、用户名、主机名、"
-    "IP/MAC、邮箱、摄像头名称与令牌等敏感信息，只保留排障所需的状态与错误摘要。"
+    "日志在界面查看和普通日志导出时都会自动脱敏：隐藏目录路径、用户名、主机名、"
+    "IP/MAC、邮箱、摄像头名称与令牌等敏感信息；如需分析问题，请导出包含配置和"
+    "原始日志的诊断包（仅隐藏令牌、密码等密钥字段）。"
+)
+DIAG_LOG_NOTICE = (
+    "诊断包包含完整配置、运行环境与原始日志，仅隐藏令牌、密码等密钥字段；"
+    "仍含本地路径、摄像头名称、IP 等信息，请勿公开发布。"
 )
 
 
@@ -768,6 +794,21 @@ def redact_log_text(text: str, app=None) -> str:
     return s
 
 
+def redact_log_secrets(text: str) -> str:
+    """仅隐藏令牌、密码、Cookie 等密钥字段，保留路径/摄像头/IP 供本地排障。"""
+    s = str(text or "")
+    if not s:
+        return ""
+    s = re.sub(r'(?i)(authorization\s*[:=]\s*(?:bearer|basic)\s+)[^\s,;]+', r'\1<已脱敏>', s)
+    s = re.sub(r'(?i)\bbearer\s+[A-Za-z0-9._~+/-]+=*', 'Bearer <已脱敏>', s)
+    s = re.sub(
+        r'(?i)(["\']?(?:password|passwd|pwd|token|secret|api[_-]?key|cookie|session)["\']?'
+        r'\s*[:=]\s*["\']?)([^\s,;&"\'<>]+)',
+        r'\1<已脱敏>', s)
+    s = re.sub(r'([?&][A-Za-z0-9_.-]+)=([^&\s"\'<>]+)', r'\1=<已脱敏>', s)
+    return s
+
+
 def build_log_export(app) -> tuple[str, str]:
     now = datetime.now()
     lines = app.logs.export_lines()
@@ -783,6 +824,84 @@ def build_log_export(app) -> tuple[str, str]:
     body = header + redacted[-LOG_EXPORT_MAX_LINES:]
     filename = f"cam-viewer-logs-{now.strftime('%Y%m%d-%H%M%S')}.txt"
     return "\n".join(body) + "\n", filename
+
+
+def build_diagnostics_export(app) -> tuple[dict, str]:
+    """生成可直接分析问题的诊断包：完整配置 + 运行环境 + 原始日志（仅隐藏密钥）。"""
+    now = datetime.now()
+    raw_lines = app.logs.export_lines()
+    log_text = redact_log_secrets("\n".join(raw_lines))
+    cfg_payload = app.export_config()
+    runtime = {
+        "version": VERSION,
+        "os": f"{platform.system()} {platform.release()}",
+        "platform": platform.platform(),
+        "python": platform.python_version(),
+        "ffmpeg": FFMPEG,
+        "ffprobe": FFPROBE,
+        "cache_dir": str(app.cache_dir),
+        "export_dir": str(getattr(getattr(app, "exports", None), "dir", "")),
+        "free_bytes_cache": free_bytes(Path(app.cache_dir)),
+        "free_bytes_export": free_bytes(Path(getattr(getattr(app, "exports", None), "dir", app.cache_dir))),
+        "timezone": list(time.tzname),
+        "now": local_now_info(),
+        "encoder": app.encoder.info(),
+        "cache": app.encoder.cache_stats(),
+        "hwdecode": bool(getattr(app.encoder, "hwdecode", False)),
+        "root": str(app.root) if app.root else None,
+        "root_allowed": bool(app.root_allowed()) if hasattr(app, "root_allowed") else False,
+        "scanning": bool(app.scanning),
+        "scan_error": str(app.scan_error or ""),
+        "recent_roots": list(app.recent or []),
+        "linked_roots": list(getattr(app, "linked_roots", []) or []),
+        "camera_bindings": list(getattr(app, "camera_bindings", []) or []),
+    }
+    try:
+        stats = app.index.stats() if (app.root_allowed() and app.index) else None
+    except Exception:
+        stats = None
+    exports_state = None
+    try:
+        if getattr(app, "exports", None) is not None:
+            exports_state = app.exports.state(cleanup=False)
+    except Exception as exc:
+        exports_state = {"error": f"{type(exc).__name__}: {exc}"}
+    mt_summary = {}
+    try:
+        mt = getattr(app, "maintenance", None)
+        if mt is not None:
+            st = mt.api_state()
+            mt_summary = {
+                "running": st.get("running"),
+                "history": (st.get("history") or [])[:20],
+                "trash": st.get("trash"),
+                "compressed": st.get("compressed"),
+                "migrations": (st.get("migrations") or [])[:10],
+                "config": st.get("config"),
+            }
+    except Exception as exc:
+        mt_summary = {"error": f"{type(exc).__name__}: {exc}"}
+    payload = {
+        "app": "cam-viewer",
+        "type": "diagnostics",
+        "formatVersion": 1,
+        "appVersion": VERSION,
+        "exportedAt": now.astimezone().isoformat(timespec="seconds"),
+        "notice": DIAG_LOG_NOTICE,
+        "runtime": runtime,
+        "config": cfg_payload.get("config"),
+        "stats": stats,
+        "export": exports_state,
+        "maintenance": mt_summary,
+        "logs": {
+            "secretsRedactedOnly": True,
+            "count": len(raw_lines),
+            "notice": DIAG_LOG_NOTICE,
+            "lines": log_text.splitlines() if log_text else [],
+        },
+    }
+    filename = f"cam-viewer-diagnostics-{now.strftime('%Y%m%d-%H%M%S')}.json"
+    return payload, filename
 
 
 # ---- 目录浏览（给网页里的"选择文件夹"用）----
@@ -1324,6 +1443,7 @@ class Encoder:
         self._lock = threading.Lock()
         self._state_lock = threading.Lock()
         self._sem = threading.Semaphore(max(1, min(3, (os.cpu_count() or 2) // 2)))
+        self.logs = None
 
         self.mode = self._normalize_mode(mode)
         self.device = self._pick_render_device()
@@ -1628,6 +1748,24 @@ class Encoder:
                 pass
         return None, b"", bool(last_hw)
 
+    def _log_event(self, level: str, message: str) -> None:
+        logs = getattr(self, "logs", None)
+        if logs is None:
+            return
+        try:
+            getattr(logs, level)(message)
+        except Exception:
+            pass
+
+    @staticmethod
+    def _err_tail(data, limit: int = 600) -> str:
+        try:
+            text = data.decode("utf-8", "replace") if isinstance(data, (bytes, bytearray)) else str(data or "")
+        except Exception:
+            text = ""
+        text = text.replace("\r", "").strip()
+        return text[-limit:]
+
     def cache(self, sid: str, src: str) -> Path | None:
         out = self.video_path(sid)
         if self.is_cached(sid):
@@ -1640,19 +1778,29 @@ class Encoder:
                     "-movflags", "+faststart", "-f", "mp4", str(tmp)]
                 try:
                     r = subprocess.run(cmd, stdout=subprocess.DEVNULL,
-                                       stderr=subprocess.DEVNULL,
+                                       stderr=subprocess.PIPE,
                                        creationflags=CREATE_NO_WINDOW, timeout=900)
-                except (OSError, subprocess.SubprocessError):
+                except subprocess.TimeoutExpired:
                     tmp.unlink(missing_ok=True)
+                    self._log_event("warn", f"转码缓存超时 sid={sid} mode={self.active} hw={hw} src={src}")
                     continue
+                except (OSError, subprocess.SubprocessError) as exc:
+                    tmp.unlink(missing_ok=True)
+                    self._log_event("warn", f"转码缓存启动失败 sid={sid} mode={self.active} hw={hw}: {type(exc).__name__}: {exc}")
+                    continue
+                err = self._err_tail(r.stderr)
                 if r.returncode == 0 and mp4_cache_valid(tmp):
                     try:
                         tmp.replace(out)
                         self.enforce_limit()
                         return out
-                    except OSError:
-                        pass
+                    except OSError as exc:
+                        self._log_event("warn", f"转码缓存写入失败 sid={sid}: {exc}")
                 # 转码/封装不完整（如硬件解码产出缺少 moov）时丢弃并尝试下一种解码方式
+                self._log_event(
+                    "warn",
+                    f"转码缓存失败 sid={sid} mode={self.active} hw={hw} rc={r.returncode} "
+                    f"valid={mp4_cache_valid(tmp)} src={src} stderr={err or '(空)'}")
                 tmp.unlink(missing_ok=True)
             return None
 
@@ -1706,12 +1854,20 @@ class Encoder:
                "-frames:v", "1", "-vf", "scale=-2:180", "-q:v", "6",
                "-f", "image2", "-y", str(out)]
         try:
-            r = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            r = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
                                creationflags=CREATE_NO_WINDOW, timeout=30)
             if r.returncode == 0 and out.is_file() and out.stat().st_size > 512:
                 return out
+            self._log_event(
+                "warn",
+                f"缩略图生成失败 sid={sid} t={max(0.0, t):.2f} rc={r.returncode} "
+                f"src={src} stderr={self._err_tail(r.stderr) or '(空)'}")
             out.unlink(missing_ok=True)
-        except (OSError, subprocess.SubprocessError):
+        except subprocess.TimeoutExpired:
+            self._log_event("warn", f"缩略图生成超时 sid={sid} t={max(0.0, t):.2f} src={src}")
+            out.unlink(missing_ok=True)
+        except (OSError, subprocess.SubprocessError) as exc:
+            self._log_event("warn", f"缩略图生成失败 sid={sid} t={max(0.0, t):.2f} src={src}: {exc}")
             out.unlink(missing_ok=True)
         return None
 
@@ -1756,6 +1912,7 @@ class App:
         self.logs = LogStore(cache_dir)
         self.encoder = Encoder(cache_dir, height, fps, crf, max_gb, encoder_mode,
                                hwdecode=hwdecode)
+        self.encoder.logs = self.logs
         self.index: Index | None = None
         self.root: Path | None = None
         self.started = time.time()
@@ -1763,18 +1920,22 @@ class App:
         self.scanning = False
         self.scan_error = ""
         cfg = load_config(cache_dir)
+        exp_cfg = cfg.get("export") if isinstance(cfg.get("export"), dict) else {}
+        self.export_keep_days = norm_export_keep_days(exp_cfg.get("keep_days"))
         self.recent: list[str] = [p for p in cfg.get("recent", []) if isinstance(p, str)]
         self.linked_roots: list[dict] = self._norm_linked_roots(cfg.get("linked_roots"))
         self.camera_bindings: list[dict] = self._norm_camera_bindings(cfg.get("camera_bindings"))
         if root is not None:
             self.set_root(root, wait=True)
         self.maintenance = Maintenance(self)
+        self.exports = ExportManager(self)
         if self.encoder.fallback_reason:
             self.logs.warn(
                 f"转码方式 {self.encoder.mode} 不可用，已自动回退到 {self.encoder.active}："
                 f"{self.encoder.fallback_reason}")
         self.logs.info(
-            f"应用初始化完成 v{VERSION}，编码方式 {self.encoder.mode}（实际 {self.encoder.active}）")
+            f"应用初始化完成 v{VERSION}，编码方式 {self.encoder.mode}（实际 {self.encoder.active}），"
+            f"导出文件目录 {self.exports.dir}，导出保留 {self.export_keep_days} 天")
 
     @staticmethod
     def _norm_linked_roots(raw) -> list[dict]:
@@ -1918,7 +2079,7 @@ class App:
         if not self.root:
             raise RuntimeError("请先选择录像目录")
         if self.maintenance.running:
-            raise RuntimeError("录像维护任务执行中，请稍候再调整摄像头绑定")
+            raise RuntimeError("定时任务执行中，请稍候再调整摄像头绑定")
         roots = self.scan_roots()
         out: list[dict] = []
         seen: dict[str, int] = {}
@@ -2055,7 +2216,7 @@ class App:
                 self._remember(target)
             except Exception as exc:
                 self.scan_error = f"{type(exc).__name__}: {exc}"
-                self.logs.error(f"扫描失败: {type(exc).__name__}: {exc}")
+                self.logs.error(f"扫描失败: {type(exc).__name__}: {exc}\n{traceback.format_exc()}")
             finally:
                 self.scanning = False
 
@@ -2130,6 +2291,7 @@ class App:
                 "linked_roots": linked,
                 "camera_bindings": bindings,
                 "encoder": self.encoder.mode,
+                "export": {"keep_days": int(self.export_keep_days)},
                 "maintenance": self.maintenance.export_config(),
             },
         }
@@ -2153,7 +2315,7 @@ class App:
             raise RuntimeError("正在扫描录像目录，请稍候再导入配置")
         with self.maintenance.lock:
             if self.maintenance.running is not None:
-                raise RuntimeError("录像维护任务执行中，请稍候再导入配置")
+                raise RuntimeError("定时任务执行中，请稍候再导入配置")
 
         warnings: list[str] = []
         seen_warn: set[str] = set()
@@ -2246,6 +2408,22 @@ class App:
             warn(f"当前设备不支持 {enc.upper()} 转码，已恢复为自动")
             enc = "auto"
 
+        keep_days = int(self.export_keep_days)
+        raw_export = data.get("export")
+        if isinstance(raw_export, dict) and raw_export.get("keep_days") is not None:
+            try:
+                raw_keep = int(float(raw_export.get("keep_days")))
+            except (TypeError, ValueError):
+                raw_keep = -1
+            if EXPORT_KEEP_DAYS_MIN <= raw_keep <= EXPORT_KEEP_DAYS_MAX:
+                keep_days = raw_keep
+            else:
+                warn(f"导出视频保留天数需为 {EXPORT_KEEP_DAYS_MIN}~{EXPORT_KEEP_DAYS_MAX} 天，已使用默认 "
+                     f"{EXPORT_KEEP_DAYS_DEFAULT} 天")
+                keep_days = EXPORT_KEEP_DAYS_DEFAULT
+        else:
+            keep_days = EXPORT_KEEP_DAYS_DEFAULT
+
         mt_cfg, mt_cams = self.maintenance.prepare_import_config(
             data.get("maintenance"), warnings, warn)
 
@@ -2255,6 +2433,7 @@ class App:
 
         cfg_to_save = {
             "encoder": enc,
+            "export": {"keep_days": keep_days},
             "recent": [str(root_path)] if root_path else [],
             "linked_roots": linked,
             "camera_bindings": bindings,
@@ -2266,6 +2445,8 @@ class App:
             self.encoder.mode = enc
             self.encoder.active, self.encoder.fallback_reason = self.encoder._resolve()
         self.maintenance.apply_import_config(mt_cfg, mt_cams)
+        self.export_keep_days = keep_days
+        self.exports.apply_keep_days(keep_days)
         self.recent = [str(root_path)] if root_path else []
         self.linked_roots = linked
         self.camera_bindings = bindings
@@ -2280,17 +2461,17 @@ class App:
                 self.scan_error = ""
         self.logs.info(
             f"导入配置完成: root={'有' if root_path else '无'} 活动目录={len(linked)} "
-            f"绑定={len(bindings)} 转码={enc} 警告={len(warnings)}")
+            f"绑定={len(bindings)} 转码={enc} 导出保留={keep_days}天 警告={len(warnings)}")
         return {"ok": True, "warnings": warnings, "status": self.status(),
                 "scanning": bool(root_path)}
 
     def reset_config(self) -> dict:
-        """恢复默认配置；保留录像文件、缓存、日志和维护历史。"""
+        """恢复默认配置；保留录像文件、缓存、日志、导出文件和定时任务历史。"""
         if self.scanning:
             raise RuntimeError("正在扫描录像目录，请稍候再重置配置")
         with self.maintenance.lock:
             if self.maintenance.running is not None:
-                raise RuntimeError("录像维护任务执行中，请稍候再重置配置")
+                raise RuntimeError("定时任务执行中，请稍候再重置配置")
         with self._lock:
             if self.scanning:
                 raise RuntimeError("正在扫描录像目录，请稍候再重置配置")
@@ -2301,12 +2482,14 @@ class App:
             self.recent = []
             self.linked_roots = []
             self.camera_bindings = []
-        save_config(self.cache_dir, {"encoder": "auto"})
+        save_config(self.cache_dir, {"encoder": "auto", "export": {"keep_days": EXPORT_KEEP_DAYS_DEFAULT}})
         with self.encoder._state_lock:
             self.encoder.mode = "auto"
             self.encoder.active, self.encoder.fallback_reason = self.encoder._resolve()
         self.maintenance.reset_config()
-        self.logs.info("已重置配置为默认值（录像、缓存、日志与维护历史保留）")
+        self.export_keep_days = EXPORT_KEEP_DAYS_DEFAULT
+        self.exports.apply_keep_days(EXPORT_KEEP_DAYS_DEFAULT)
+        self.logs.info("已重置配置为默认值（录像、缓存、日志、导出文件与定时任务历史保留）")
         return {"ok": True, "status": self.status()}
 
 
@@ -2960,13 +3143,23 @@ class Maintenance:
 
     def stop_scheduler(self) -> None:
         self._stop.set()
+        th = getattr(self, "_thread", None)
+        if th is not None and th.is_alive() and th is not threading.current_thread():
+            try:
+                th.join(timeout=3)
+            except Exception:
+                pass
 
     def _scheduler_loop(self) -> None:
         while not self._stop.wait(15):
             try:
                 self.tick()
-            except Exception:
-                pass
+            except Exception as exc:
+                try:
+                    self.app.logs.error(
+                        f"定时任务调度异常: {type(exc).__name__}: {exc}\n{traceback.format_exc()}")
+                except Exception:
+                    pass
 
     def tick(self, now: float | None = None) -> str | None:
         """检查是否有到点的定时任务；返回本次启动的任务名（测试用）。
@@ -3000,6 +3193,9 @@ class Maintenance:
                     try:
                         plan = self._build_plan(task, scheduled=True, camera=cam, cfg=scoped)
                     except Exception as exc:
+                        self.app.logs.warn(
+                            f"定时任务计划失败 task={task} camera={cam or '默认'}: "
+                            f"{type(exc).__name__}: {exc}")
                         with self.lock:
                             self.last_scheduled.setdefault(cam, {})[task] = today
                             self._add_history(task, False, time.time(), "failed", {}, str(exc), camera=cam)
@@ -3537,6 +3733,7 @@ class Maintenance:
             status = "done"
             summary: dict = {}
             error = ""
+            error_tb = ""
             try:
                 status, summary = runner(job)
             except _MaintCancelled:
@@ -3544,6 +3741,7 @@ class Maintenance:
             except Exception as exc:
                 status = "failed"
                 error = str(exc) or type(exc).__name__
+                error_tb = traceback.format_exc()
             finally:
                 ended = {
                     "id": job["id"], "task": task, "manual": bool(manual),
@@ -3556,8 +3754,6 @@ class Maintenance:
                 with self.lock:
                     self.history.insert(0, ended)
                     self.history = self.history[:50]
-                    self.running = None
-                    self.cancel_event.clear()
                     self._save()
                 detail = ""
                 if isinstance(summary, dict):
@@ -3575,8 +3771,15 @@ class Maintenance:
                     text += f" error={error}"
                 if level == "ERROR":
                     self.app.logs.error(text)
+                    if error_tb:
+                        self.app.logs.error(f"定时任务异常堆栈 id={job['id']}\n{error_tb}")
                 else:
                     self.app.logs.info(text)
+                # 日志写入完成后再释放 running，确保测试/接口看到空闲时不会再有收尾日志落盘
+                with self.lock:
+                    if self.running is job:
+                        self.running = None
+                    self.cancel_event.clear()
 
         self.app.logs.info(
             f"维护任务开始 task={task} id={job['id']} "
@@ -4815,6 +5018,685 @@ class Maintenance:
             "server_now": local_now_info(),
         }
 
+class ExportManager:
+    """异步导出视频：先在 NAS 本地合并（无损复制，失败回退转码）成 mp4，再供下载。
+
+    - 支持跨天时间范围，按摄像头收集片段；
+    - 任务记录持久化到 cache/exports.json，文件保存在 cache/exports/；
+    - 完成后的文件按保留天数（默认 3 天，可配置 1~30 天）自动清理，记录保留状态；
+    - 服务重启时把中断的 queued/running 任务标为失败，清理临时文件。
+    """
+
+    def __init__(self, app):
+        self.app = app
+        self.cache_dir = Path(app.cache_dir)
+        self.dir = self.cache_dir / "exports"
+        self.state_file = self.cache_dir / "exports.json"
+        self.lock = threading.RLock()
+        self.records: list[dict] = []
+        self._queue: queue.Queue[str] = queue.Queue()
+        self._worker: threading.Thread | None = None
+        self._worker_lock = threading.Lock()
+        self._stop = threading.Event()
+        try:
+            self.dir.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            pass
+        self._load()
+        self._recover()
+
+    # -- 持久化 -----------------------------------------------------------
+    def _load(self) -> None:
+        try:
+            data = json.loads(self.state_file.read_text("utf-8"))
+        except (OSError, ValueError):
+            data = {}
+        raw = data.get("records") if isinstance(data, dict) else None
+        out: list[dict] = []
+        allowed = {"queued", "running", "done", "error", "expired", "deleted"}
+        for item in (raw if isinstance(raw, list) else []):
+            if not isinstance(item, dict):
+                continue
+            rid = str(item.get("id") or "").strip()
+            if not rid:
+                continue
+            fn = os.path.basename(str(item.get("filename") or "").strip())
+            if not fn:
+                continue
+            try:
+                start_ts = int(item.get("start_ts") or 0)
+                end_ts = int(item.get("end_ts") or 0)
+                created_ts = int(item.get("created_ts") or 0)
+            except (TypeError, ValueError):
+                continue
+            if end_ts <= start_ts or created_ts <= 0:
+                continue
+            status = str(item.get("status") or "error")
+            if status not in allowed:
+                status = "error"
+            rec = {
+                "id": rid,
+                "camera": str(item.get("camera") or "")[:80],
+                "start_ts": start_ts, "end_ts": end_ts,
+                "start_text": str(item.get("start_text") or ""),
+                "end_text": str(item.get("end_text") or ""),
+                "created_ts": created_ts,
+                "status": status,
+                "progress": max(0, min(100, int(item.get("progress") or 0))),
+                "message": str(item.get("message") or ""),
+                "error": str(item.get("error") or ""),
+                "filename": fn,
+                "size": max(0, int(item.get("size") or 0)),
+                "segments": max(0, int(item.get("segments") or 0)),
+                "started_ts": max(0, int(item.get("started_ts") or 0)),
+                "finished_ts": max(0, int(item.get("finished_ts") or 0)),
+                "expires_ts": max(0, int(item.get("expires_ts") or 0)),
+                "expired_ts": max(0, int(item.get("expired_ts") or 0)),
+                "deleted_ts": max(0, int(item.get("deleted_ts") or 0)),
+            }
+            out.append(rec)
+        out.sort(key=lambda r: int(r.get("created_ts") or 0), reverse=True)
+        self.records = out[:EXPORT_RECORD_LIMIT]
+
+    def _save_locked(self) -> None:
+        try:
+            _atomic_json(self.state_file, {"formatVersion": 1, "records": self.records})
+        except OSError as exc:
+            self.app.logs.warn(f"保存导出记录失败: {exc}")
+
+    def _recover(self) -> None:
+        """重启恢复：中断任务标记失败，删除遗留的临时合并/输出文件。"""
+        now = int(time.time())
+        changed = False
+        with self.lock:
+            for rec in self.records:
+                if rec.get("status") in ("queued", "running"):
+                    rec["status"] = "error"
+                    rec["message"] = "服务重启导致导出中断，请重新创建导出"
+                    rec["error"] = "服务重启导致导出中断"
+                    rec["finished_ts"] = now
+                    changed = True
+                elif rec.get("status") == "done":
+                    path = self._file_path(rec)
+                    if not path.is_file():
+                        rec["status"] = "expired"
+                        rec["message"] = "导出文件已不存在"
+                        rec["expired_ts"] = now
+                        rec["size"] = 0
+                        changed = True
+            if changed:
+                self._save_locked()
+        try:
+            for p in list(self.dir.glob(".part-*")) + list(self.dir.glob(".concat-*")):
+                try:
+                    p.unlink(missing_ok=True)
+                except OSError:
+                    pass
+        except OSError:
+            pass
+        self.cleanup_expired()
+
+    # -- 后台线程 ---------------------------------------------------------
+    def ensure_worker(self) -> None:
+        with self._worker_lock:
+            if self._worker is not None and self._worker.is_alive():
+                return
+            self._stop.clear()
+            self._worker = threading.Thread(target=self._worker_loop, name="export-worker", daemon=True)
+            self._worker.start()
+
+    def start_housekeeping(self) -> None:
+        """启动后台线程，定时清理过期导出文件（即使没有新任务）。"""
+        self.ensure_worker()
+
+    def _worker_loop(self) -> None:
+        while not self._stop.is_set():
+            try:
+                job_id = self._queue.get(timeout=30)
+            except queue.Empty:
+                try:
+                    self.cleanup_expired()
+                except Exception:
+                    pass
+                continue
+            try:
+                self._run_job(job_id)
+            except Exception:
+                self.app.logs.error(f"导出后台线程异常 id={job_id}\n{traceback.format_exc()}")
+            finally:
+                try:
+                    self._queue.task_done()
+                except Exception:
+                    pass
+            try:
+                self.cleanup_expired()
+            except Exception:
+                pass
+
+    # -- 工具 -------------------------------------------------------------
+    @staticmethod
+    def _parse_dt(raw) -> datetime:
+        text = str(raw or "").strip().replace(" ", "T")
+        if not text:
+            raise ValueError("缺少开始或结束时间")
+        text = text.replace("Z", "")
+        try:
+            dt = datetime.fromisoformat(text)
+        except ValueError:
+            dt = None
+            for fmt in ("%Y-%m-%dT%H:%M:%S", "%Y-%m-%dT%H:%M", "%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M"):
+                try:
+                    dt = datetime.strptime(str(raw or "").strip(), fmt)
+                    break
+                except ValueError:
+                    continue
+            if dt is None:
+                raise ValueError("时间格式不正确，应为 YYYY-MM-DD HH:MM:SS")
+        return dt.replace(tzinfo=None, microsecond=0)
+
+    def _file_path(self, rec: dict) -> Path:
+        return self.dir / os.path.basename(str(rec.get("filename") or ""))
+
+    def _collect_segments(self, camera: str, start_ts: int, end_ts: int) -> list[Segment]:
+        if self.app.scanning:
+            raise RuntimeError("正在扫描录像目录，请稍候再创建导出")
+        if not self.app.root_allowed() or not self.app.index:
+            raise RuntimeError("请先选择录像目录并等待扫描完成")
+        idx = self.app.index
+        with idx.lock:
+            cams = list(idx.cams)
+            all_segs = list(idx.segs)
+        cam = str(camera or "").strip()
+        if cam and cams and cam not in cams:
+            raise ValueError(f"摄像头「{cam}」不存在或没有录像")
+        picked: list[Segment] = []
+        for s in all_segs:
+            if cam and s.cam != cam:
+                continue
+            dur = max(float(s.dur or 0), 1.0)
+            if s.start < end_ts and (s.start + dur) > start_ts:
+                picked.append(s)
+        picked.sort(key=lambda s: s.start)
+        return picked
+
+    def _next_filename_locked(self, camera: str, start_dt: datetime, end_dt: datetime, rid: str) -> str:
+        cam_part = _safe_segment(camera or "录像", "录像")
+        base = f"{cam_part}_{start_dt:%Y%m%d-%H%M%S}_{end_dt:%Y%m%d-%H%M%S}.mp4"
+        used = {str(r.get("filename") or "") for r in self.records}
+        if base not in used and not (self.dir / base).exists():
+            return base
+        stem, ext = os.path.splitext(base)
+        cand = f"{stem}_{rid[:4]}{ext}"
+        i = 2
+        while cand in used or (self.dir / cand).exists():
+            cand = f"{stem}_{rid[:4]}-{i}{ext}"
+            i += 1
+        return cand
+
+    def _update(self, rec_id: str, **fields) -> dict | None:
+        with self.lock:
+            rec = next((r for r in self.records if r.get("id") == rec_id), None)
+            if rec is None:
+                return None
+            rec.update(fields)
+            self._save_locked()
+            return dict(rec)
+
+    def _event(self, rec_id: str, level: str, message: str) -> None:
+        try:
+            fn = getattr(self.app.logs, level)
+            fn(f"{message} id={rec_id}")
+        except Exception:
+            pass
+
+    @staticmethod
+    def _write_concat_list(listfile: Path, segs: list[Segment]) -> None:
+        lines = ["ffconcat version 1.0"]
+        for s in segs:
+            p = str(s.path).replace("\\", "/").replace("'", "'\\''")
+            lines.append(f"file '{p}'")
+        listfile.write_text("\n".join(lines) + "\n", "utf-8")
+
+    # -- 创建、查询、设置 -------------------------------------------------
+    def create(self, camera="", start="", end="") -> dict:
+        if not FFMPEG:
+            raise RuntimeError("未找到 ffmpeg，无法导出视频")
+        start_dt = self._parse_dt(start)
+        end_dt = self._parse_dt(end)
+        start_ts = int(start_dt.timestamp())
+        end_ts = int(end_dt.timestamp())
+        if end_ts <= start_ts:
+            raise ValueError("结束时间需晚于开始时间")
+        if end_ts - start_ts > EXPORT_MAX_RANGE_DAYS * 86400:
+            raise ValueError(f"单次导出最长 {EXPORT_MAX_RANGE_DAYS} 天，请缩短时间范围")
+        mt_running = getattr(getattr(self.app, "maintenance", None), "running", None)
+        if mt_running:
+            raise RuntimeError("定时任务执行中，请稍候再创建导出")
+        cam = str(camera or "").strip()
+        segs = self._collect_segments(cam, start_ts, end_ts)
+        if not segs:
+            raise ValueError("所选时间范围内没有录像")
+        if len(segs) > EXPORT_MAX_SEGMENTS:
+            raise ValueError(f"时间范围内片段过多（{len(segs)} 个，上限 {EXPORT_MAX_SEGMENTS}），请缩短时间范围")
+        try:
+            if free_bytes(self.dir) < 128 * 1024 * 1024:
+                raise RuntimeError("导出目录所在磁盘剩余空间不足 128 MB")
+        except OSError:
+            pass
+        with self.lock:
+            active = sum(1 for r in self.records if r.get("status") in ("queued", "running"))
+            if active >= 5:
+                raise RuntimeError("同时进行的导出任务过多，请等待完成后再创建")
+            rid = uuid.uuid4().hex[:12]
+            filename = self._next_filename_locked(cam, start_dt, end_dt, rid)
+            now = int(time.time())
+            rec = {
+                "id": rid,
+                "camera": cam,
+                "start_ts": start_ts, "end_ts": end_ts,
+                "start_text": start_dt.strftime("%Y-%m-%d %H:%M:%S"),
+                "end_text": end_dt.strftime("%Y-%m-%d %H:%M:%S"),
+                "created_ts": now,
+                "status": "queued", "progress": 0,
+                "message": "排队等待合并…", "error": "",
+                "filename": filename, "size": 0,
+                "segments": len(segs),
+                "started_ts": 0, "finished_ts": 0, "expires_ts": 0,
+                "expired_ts": 0, "deleted_ts": 0,
+            }
+            self.records.insert(0, rec)
+            self._prune_locked()
+            self._save_locked()
+        self.ensure_worker()
+        self._queue.put(rid)
+        self.app.logs.info(
+            f"导出任务已创建 id={rid} camera={cam or '全部'} 范围={rec['start_text']}~{rec['end_text']} "
+            f"片段={len(segs)} 文件={rec['filename']}")
+        return self._public_record(rec)
+
+    def _prune_locked(self) -> None:
+        if len(self.records) <= EXPORT_RECORD_LIMIT:
+            return
+        active = [r for r in self.records if r.get("status") in ("queued", "running")]
+        terminal = [r for r in self.records if r.get("status") not in ("queued", "running")]
+        keep_n = max(0, EXPORT_RECORD_LIMIT - len(active))
+        self.records = sorted(active + terminal[:keep_n],
+                              key=lambda r: int(r.get("created_ts") or 0), reverse=True)
+
+    def _public_record(self, rec: dict) -> dict:
+        out = dict(rec)
+        path = self._file_path(rec)
+        downloadable = rec.get("status") == "done" and path.is_file()
+        out["downloadable"] = bool(downloadable)
+        if rec.get("status") == "done" and not downloadable:
+            out["status"] = "expired"
+            out["message"] = "导出文件已不存在"
+        return out
+
+    def state(self, cleanup: bool = True) -> dict:
+        if cleanup:
+            self.cleanup_expired()
+        with self.lock:
+            records = [self._public_record(r) for r in self.records]
+            active = sum(1 for r in records if r.get("status") in ("queued", "running"))
+            done_recs = [r for r in records if r.get("status") == "done"]
+            done_bytes = sum(int(r.get("size") or 0) for r in done_recs)
+            try:
+                used = sum(p.stat().st_size for p in self.dir.iterdir()
+                           if p.is_file() and not p.name.startswith("."))
+            except OSError:
+                used = 0
+            storage = {
+                "dir": str(self.dir),
+                "used_bytes": used,
+                "free_bytes": free_bytes(self.dir),
+            }
+        return {
+            "version": VERSION,
+            "config": {
+                "keep_days": int(getattr(self.app, "export_keep_days", EXPORT_KEEP_DAYS_DEFAULT)),
+                "min_days": EXPORT_KEEP_DAYS_MIN,
+                "max_days": EXPORT_KEEP_DAYS_MAX,
+                "max_range_days": EXPORT_MAX_RANGE_DAYS,
+                "max_segments": EXPORT_MAX_SEGMENTS,
+            },
+            "records": records,
+            "summary": {
+                "total": len(records), "active": active,
+                "done": len(done_recs), "done_bytes": done_bytes,
+            },
+            "storage": storage,
+            "now": int(time.time()),
+            "server_now": local_now_info(),
+        }
+
+    def download_info(self, rec_id: str) -> tuple[Path, str]:
+        rid = str(rec_id or "").strip()
+        with self.lock:
+            rec = next((r for r in self.records if r.get("id") == rid), None)
+            if rec is None:
+                raise KeyError("导出记录不存在")
+            status = rec.get("status")
+            path = self._file_path(rec)
+            if status == "done":
+                if path.is_file():
+                    return path, str(rec.get("filename") or path.name)
+                rec["status"] = "expired"
+                rec["message"] = "导出文件已不存在"
+                rec["expired_ts"] = int(time.time())
+                rec["size"] = 0
+                self._save_locked()
+                raise FileNotFoundError("导出文件不存在或已过期")
+            if status in ("expired", "deleted"):
+                raise FileNotFoundError("导出文件已过期或已删除")
+            if status in ("queued", "running"):
+                raise RuntimeError("导出尚未完成，请稍后再下载")
+            raise FileNotFoundError("导出任务未生成文件")
+
+    def delete(self, rec_id: str) -> dict:
+        rid = str(rec_id or "").strip()
+        with self.lock:
+            rec = next((r for r in self.records if r.get("id") == rid), None)
+            if rec is None:
+                raise KeyError("导出记录不存在")
+            if rec.get("status") in ("queued", "running"):
+                raise RuntimeError("导出任务执行中，完成后再删除")
+            path = self._file_path(rec)
+            if path.exists():
+                try:
+                    path.unlink()
+                except OSError as exc:
+                    raise RuntimeError(f"删除导出文件失败：{exc}")
+            rec["status"] = "deleted"
+            rec["deleted_ts"] = int(time.time())
+            rec["expires_ts"] = 0
+            rec["size"] = 0
+            rec["message"] = "已手动删除"
+            rec["error"] = ""
+            self._save_locked()
+        self.app.logs.info(f"手动删除导出文件 id={rid} file={rec.get('filename')}")
+        return self.state(cleanup=False)
+
+    def update_keep_days(self, raw) -> dict:
+        try:
+            days = int(float(raw))
+        except (TypeError, ValueError):
+            raise ValueError(f"保留天数需为 {EXPORT_KEEP_DAYS_MIN}~{EXPORT_KEEP_DAYS_MAX} 的整数")
+        if days < EXPORT_KEEP_DAYS_MIN or days > EXPORT_KEEP_DAYS_MAX:
+            raise ValueError(f"保留天数需为 {EXPORT_KEEP_DAYS_MIN}~{EXPORT_KEEP_DAYS_MAX} 天")
+        cfg = load_config(self.cache_dir)
+        cfg["export"] = {"keep_days": days}
+        save_config(self.cache_dir, cfg)
+        self.app.export_keep_days = days
+        self.apply_keep_days(days)
+        self.app.logs.info(f"更新导出视频设置: 保留天数={days}天（已立即应用到现有导出文件）")
+        return self.state(cleanup=False)
+
+    def apply_keep_days(self, days, persist_warning: bool = False) -> None:
+        days = norm_export_keep_days(days)
+        now = int(time.time())
+        changed = False
+        with self.lock:
+            for rec in self.records:
+                if rec.get("status") != "done":
+                    continue
+                base = int(rec.get("finished_ts") or rec.get("created_ts") or now)
+                new_exp = base + days * 86400
+                if int(rec.get("expires_ts") or 0) != new_exp:
+                    rec["expires_ts"] = new_exp
+                    changed = True
+            if changed:
+                self._save_locked()
+        self.cleanup_expired()
+
+    def cleanup_expired(self, now: int | None = None) -> int:
+        now = int(time.time()) if now is None else int(now)
+        expired = 0
+        changed = False
+        logs: list[tuple[str, str]] = []
+        with self.lock:
+            for rec in self.records:
+                if rec.get("status") != "done":
+                    continue
+                path = self._file_path(rec)
+                exp = int(rec.get("expires_ts") or 0)
+                if not exp:
+                    base = int(rec.get("finished_ts") or rec.get("created_ts") or now)
+                    exp = base + int(getattr(self.app, "export_keep_days", EXPORT_KEEP_DAYS_DEFAULT)) * 86400
+                    rec["expires_ts"] = exp
+                    changed = True
+                if not path.is_file():
+                    rec["status"] = "expired"
+                    rec["expired_ts"] = now
+                    rec["message"] = "导出文件已不存在"
+                    rec["size"] = 0
+                    changed = True
+                    expired += 1
+                    logs.append(("info", f"导出文件已不存在，标记过期 id={rec.get('id')} file={rec.get('filename')}"))
+                    continue
+                if exp <= now:
+                    try:
+                        path.unlink(missing_ok=True)
+                    except OSError as exc:
+                        logs.append(("warn", f"自动删除过期导出文件失败 id={rec.get('id')} file={rec.get('filename')}: {exc}"))
+                        continue
+                    rec["status"] = "expired"
+                    rec["expired_ts"] = now
+                    rec["size"] = 0
+                    rec["message"] = "已到期自动删除"
+                    changed = True
+                    expired += 1
+                    logs.append(("info", f"已自动删除过期导出文件 id={rec.get('id')} file={rec.get('filename')}"))
+            before = len(self.records)
+            self._prune_locked()
+            if len(self.records) != before:
+                changed = True
+            if changed:
+                self._save_locked()
+        for level, msg in logs:
+            try:
+                getattr(self.app.logs, level)(msg)
+            except Exception:
+                pass
+        return expired
+
+    # -- 后台执行 ---------------------------------------------------------
+    def _copy_concat(self, listfile: Path, tmp: Path) -> tuple[bool, str, int]:
+        cmd = [FFMPEG or "ffmpeg", "-hide_banner", "-v", "error", "-nostdin", "-y",
+               "-f", "concat", "-safe", "0", "-i", str(listfile),
+               "-map", "0:v:0", "-map", "0:a:0?", "-c", "copy",
+               "-movflags", "+faststart", str(tmp)]
+        try:
+            proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                                    creationflags=CREATE_NO_WINDOW)
+            try:
+                _out, err = proc.communicate(timeout=1800)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                try:
+                    proc.communicate(timeout=5)
+                except Exception:
+                    pass
+                return False, "无损合并超时", -1
+            text = (err or b"").decode("utf-8", "replace").replace("\r", "").strip()
+            ok = proc.returncode == 0 and tmp.is_file() and tmp.stat().st_size > 1024 and mp4_cache_valid(tmp)
+            if ok:
+                return True, text, 0
+            return False, text[-800:], int(proc.returncode)
+        except (OSError, subprocess.SubprocessError) as exc:
+            return False, f"{type(exc).__name__}: {exc}", -1
+
+    def _transcode_concat(self, rec_id: str, listfile: Path, tmp: Path,
+                          expected_dur: float) -> tuple[bool, str]:
+        enc = self.app.encoder
+        if not FFMPEG:
+            return False, "未找到 ffmpeg"
+        attempts: list[tuple[str, bool]] = [(enc.active, hw) for hw in enc.hw_attempts()]
+        if enc.active != "cpu":
+            attempts.append(("cpu", False))
+        last_err = ""
+        for mode, hw in attempts:
+            tmp.unlink(missing_ok=True)
+            cmd = enc.ffmpeg_head(mode) + ["-y"] + enc.decode_args(mode, hw)
+            cmd += [
+                "-f", "concat", "-safe", "0", "-i", str(listfile),
+                "-map", "0:v:0", "-map", "0:a:0?",
+            ]
+            cmd += enc.encode_args(mode)
+            cmd += [
+                "-c:a", "aac", "-b:a", "96k",
+                "-movflags", "+faststart", "-progress", "pipe:1", "-nostats",
+                str(tmp),
+            ]
+            proc = None
+            timer = None
+            err_lines: deque[str] = deque(maxlen=80)
+            try:
+                proc = subprocess.Popen(
+                    cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                    text=True, encoding="utf-8", errors="replace",
+                    creationflags=CREATE_NO_WINDOW)
+                timer = threading.Timer(7200, lambda p=proc: p.kill() if p.poll() is None else None)
+                timer.daemon = True
+                timer.start()
+
+                def drain(stream, buf):
+                    try:
+                        for ln in stream:
+                            s = ln.rstrip()
+                            if s:
+                                buf.append(s)
+                    except Exception:
+                        pass
+
+                err_thread = threading.Thread(target=drain, args=(proc.stderr, err_lines), daemon=True)
+                err_thread.start()
+                last_save = 0.0
+                expect = max(1.0, float(expected_dur or 1.0))
+                assert proc.stdout is not None
+                for line in proc.stdout:
+                    line = line.strip()
+                    if line.startswith("out_time_us=") or line.startswith("out_time_ms="):
+                        try:
+                            sec = float(line.split("=", 1)[1]) / 1_000_000.0
+                        except (TypeError, ValueError):
+                            continue
+                        pct = min(95, max(12, int(12 + 83 * min(1.0, sec / expect))))
+                        now = time.time()
+                        if now - last_save >= 1.0:
+                            last_save = now
+                            self._update(rec_id, progress=pct, message=f"正在转码合并… {pct}%")
+                try:
+                    rc = proc.wait(timeout=7200)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    rc = -1
+                err_thread.join(timeout=2)
+                tail = "\n".join(err_lines)[-800:]
+                ok = rc == 0 and tmp.is_file() and tmp.stat().st_size > 1024 and mp4_cache_valid(tmp)
+                if ok:
+                    return True, tail
+                last_err = f"mode={mode} hwdecode={hw} rc={rc} stderr={tail or '(空)'}"
+                self._event(rec_id, "warn", f"导出转码尝试失败 {last_err}")
+            except (OSError, subprocess.SubprocessError) as exc:
+                last_err = f"mode={mode} hwdecode={hw} {type(exc).__name__}: {exc}"
+                self._event(rec_id, "warn", f"导出转码启动失败 {last_err}")
+            finally:
+                if timer is not None:
+                    timer.cancel()
+                if proc is not None and proc.poll() is None:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+                for stream in (getattr(proc, "stdout", None), getattr(proc, "stderr", None)) if proc is not None else ():
+                    try:
+                        if stream is not None:
+                            stream.close()
+                    except Exception:
+                        pass
+                tmp.unlink(missing_ok=True)
+        return False, last_err or "转码失败"
+
+    def _run_job(self, rec_id: str) -> None:
+        with self.lock:
+            rec = next((r for r in self.records if r.get("id") == rec_id), None)
+            if rec is None or rec.get("status") != "queued":
+                return
+            rec["status"] = "running"
+            rec["started_ts"] = int(time.time())
+            rec["progress"] = 3
+            rec["message"] = "正在准备片段…"
+            rec["error"] = ""
+            snapshot = dict(rec)
+            self._save_locked()
+        t0 = time.time()
+        listfile = self.dir / f".concat-{rec_id}.txt"
+        tmp = self.dir / f".part-{rec_id}.mp4"
+        final_path = self._file_path(snapshot)
+        filename = snapshot["filename"]
+        self._event(rec_id, "info",
+                    f"导出任务开始 camera={snapshot.get('camera') or '全部'} "
+                    f"范围={snapshot.get('start_text')}~{snapshot.get('end_text')} "
+                    f"片段={snapshot.get('segments')} 文件={filename}")
+        try:
+            segs = self._collect_segments(snapshot.get("camera") or "",
+                                          int(snapshot["start_ts"]), int(snapshot["end_ts"]))
+            if not segs:
+                raise RuntimeError("所选时间范围内没有可用录像片段（可能已被清理或移动）")
+            missing = [s.path for s in segs if not os.path.isfile(s.path)]
+            if missing:
+                raise RuntimeError(f"有 {len(missing)} 个录像片段不存在，无法合并：{missing[0]}")
+            self._write_concat_list(listfile, segs)
+            expected = max(1.0, min(float(snapshot["end_ts"] - snapshot["start_ts"]),
+                                    sum(max(float(s.dur or 0), 1.0) for s in segs)))
+            self._update(rec_id, progress=20, message="正在无损合并片段…")
+            ok, copy_err, copy_rc = self._copy_concat(listfile, tmp)
+            method = "lossless"
+            if ok:
+                self._update(rec_id, progress=85, message="正在校验合并结果…")
+            else:
+                tmp.unlink(missing_ok=True)
+                self._event(rec_id, "warn",
+                            f"无损合并失败，改用转码合并 rc={copy_rc} stderr={copy_err or '(空)'}")
+                self._update(rec_id, progress=12, message="无损合并不可用，改为转码合并…")
+                ok2, trans_err = self._transcode_concat(rec_id, listfile, tmp, expected)
+                if not ok2:
+                    raise RuntimeError(f"合并失败：{trans_err or copy_err or '解码器没有输出'}")
+                method = "transcode"
+            if not tmp.is_file() or tmp.stat().st_size <= 1024 or not mp4_cache_valid(tmp):
+                raise RuntimeError("合并输出文件校验失败")
+            final_path.parent.mkdir(parents=True, exist_ok=True)
+            os.replace(str(tmp), str(final_path))
+            size = final_path.stat().st_size
+            finished = int(time.time())
+            expires = finished + int(getattr(self.app, "export_keep_days", EXPORT_KEEP_DAYS_DEFAULT)) * 86400
+            self._update(
+                rec_id, status="done", progress=100, message="已完成，可下载",
+                error="", size=size, finished_ts=finished, expires_ts=expires,
+                filename=final_path.name)
+            self._event(
+                rec_id, "info",
+                f"导出任务完成 method={method} 文件={filename} 大小={human_size(size)} "
+                f"耗时={round(finished - t0, 1)}s 保留至={datetime.fromtimestamp(expires):%Y-%m-%d %H:%M:%S}")
+        except Exception as exc:
+            tmp.unlink(missing_ok=True)
+            finished = int(time.time())
+            msg = str(exc) or type(exc).__name__
+            self._update(
+                rec_id, status="error", progress=0, message="导出失败", error=msg,
+                finished_ts=finished)
+            self._event(
+                rec_id, "error",
+                f"导出任务失败 耗时={round(finished - t0, 1)}s 文件={filename} error={msg}")
+        finally:
+            listfile.unlink(missing_ok=True)
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = f"XiaomiCamViewer/{VERSION}"
     protocol_version = "HTTP/1.1"
@@ -4943,6 +5825,12 @@ class Handler(BaseHTTPRequestHandler):
                 return self._api_config_import()
             if path == "/api/config/reset":
                 return self._api_config_reset()
+            if path == "/api/exports":
+                return self._api_exports_create()
+            if path == "/api/exports/delete":
+                return self._api_exports_delete()
+            if path == "/api/exports/config":
+                return self._api_exports_config()
             return self._err(404, "未知路径")
         except (BrokenPipeError, ConnectionResetError):
             self.close_connection = True
@@ -4951,7 +5839,7 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 self.app.logs.error(
                     f"POST 接口异常 path={urllib.parse.urlsplit(self.path).path} "
-                    f"{type(exc).__name__}: {exc}")
+                    f"{type(exc).__name__}: {exc}\n{traceback.format_exc()}")
             except Exception:
                 pass
             try:
@@ -5067,7 +5955,9 @@ class Handler(BaseHTTPRequestHandler):
                 "/api/stream": self._api_stream,
                 "/api/media": self._api_media,
                 "/api/thumb": self._api_thumb,
-                "/api/export": self._api_export,
+                "/api/export": self._api_export_legacy,
+                "/api/exports": self._api_exports_list,
+                "/api/exports/download": self._api_exports_download,
                 "/api/reindex": self._api_reindex,
                 "/api/fs/drives": self._api_fs_drives,
                 "/api/fs/list": self._api_fs_list,
@@ -5077,6 +5967,7 @@ class Handler(BaseHTTPRequestHandler):
                 "/api/config/export": self._api_config_export,
                 "/api/logs": self._api_logs,
                 "/api/logs/export": self._api_logs_export,
+                "/api/diagnostics/export": self._api_diagnostics_export,
             }.get(path)
             if api:
                 return api(q)
@@ -5087,7 +5978,7 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 self.app.logs.error(
                     f"GET 接口异常 path={urllib.parse.urlsplit(self.path).path} "
-                    f"{type(exc).__name__}: {exc}")
+                    f"{type(exc).__name__}: {exc}\n{traceback.format_exc()}")
             except Exception:
                 pass
             try:
@@ -5167,6 +6058,8 @@ class Handler(BaseHTTPRequestHandler):
             "linked_roots": st["linked_roots"],
             "cache": enc.cache_stats(),
             "encoder": enc.info(),
+            "export_keep_days": int(self.app.export_keep_days),
+            "export_max_range_days": EXPORT_MAX_RANGE_DAYS,
             "now": int(time.time()),
             "server_now": local_now_info(),
         })
@@ -5211,7 +6104,7 @@ class Handler(BaseHTTPRequestHandler):
             limit = int(q.get("limit") or 200)
         except (TypeError, ValueError):
             limit = 200
-        limit = max(20, min(1000, limit))
+        limit = max(20, min(2000, limit))
         raw_lines = self.app.logs.recent(limit)
         lines = redact_log_text("\n".join(raw_lines), self.app).splitlines()[-limit:]
         self._json({
@@ -5228,6 +6121,14 @@ class Handler(BaseHTTPRequestHandler):
         text, filename = build_log_export(self.app)
         self.app.logs.info("已导出脱敏日志")
         self._raw_download(text.encode("utf-8"), "text/plain; charset=utf-8", filename)
+
+    def _api_diagnostics_export(self, q):
+        payload, filename = build_diagnostics_export(self.app)
+        body = json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8")
+        self.app.logs.info(
+            f"已导出诊断包（含配置与详细日志） 日志行数={(payload.get('logs') or {}).get('count', 0)} "
+            f"大小={human_size(len(body))}")
+        self._raw_download(body, "application/json; charset=utf-8", filename)
 
     def _api_set_encoder(self):
         try:
@@ -5287,7 +6188,7 @@ class Handler(BaseHTTPRequestHandler):
     def _api_open(self, q):
         """切换录像目录，扫描在后台跑，前端轮询 /api/scan。"""
         if self.app.maintenance.running:
-            return self._err(409, "录像维护任务执行中，请稍候再切换目录")
+            return self._err(409, "定时任务执行中，请稍候再切换目录")
         raw = q.get("path", "").strip()
         if not raw:
             return self._err(400, "缺少 path 参数")
@@ -5390,7 +6291,7 @@ class Handler(BaseHTTPRequestHandler):
     # -- 关联目录（把多个文件夹合并成同一个摄像头时间轴）-------------------
     def _api_root_link(self):
         if self.app.maintenance.running:
-            return self._err(409, "录像维护任务执行中，请稍候再调整关联目录")
+            return self._err(409, "定时任务执行中，请稍候再调整关联目录")
         try:
             data = self._read_json_body()
             path = str(data.get("path") or "").strip()
@@ -5406,7 +6307,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def _api_root_unlink(self):
         if self.app.maintenance.running:
-            return self._err(409, "录像维护任务执行中，请稍候再调整关联目录")
+            return self._err(409, "定时任务执行中，请稍候再调整关联目录")
         try:
             data = self._read_json_body()
             path = str(data.get("path") or "").strip()
@@ -5422,7 +6323,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def _api_cam_bindings(self):
         if self.app.maintenance.running:
-            return self._err(409, "录像维护任务执行中，请稍候再调整摄像头绑定")
+            return self._err(409, "定时任务执行中，请稍候再调整摄像头绑定")
         try:
             data = self._read_json_body(limit=262144)
             items = data.get("bindings")
@@ -5464,13 +6365,14 @@ class Handler(BaseHTTPRequestHandler):
         if not self.app.root:
             return self._err(400, "还没有选择录像目录")
         if self.app.maintenance.running:
-            return self._err(409, "录像维护任务执行中，请稍候再重新扫描")
+            return self._err(409, "定时任务执行中，请稍候再重新扫描")
         try:
             self.app.set_root(self.app.root, wait=False)
         except PermissionError:
             return self._err(403, "当前录像目录不在飞牛「授权目录」中，请重新选择")
         except RuntimeError as exc:
             return self._err(409, str(exc))
+        self.app.logs.info("手动触发重新扫描录像目录")
         self._json({"ok": True, "scanning": True})
 
     def _seg(self, q):
@@ -5573,6 +6475,10 @@ class Handler(BaseHTTPRequestHandler):
 
         proc, first, _used_hw = self.app.encoder.open_stream(seg.path, ss, dur, height=height)
         if proc is None:
+            self.app.logs.warn(
+                f"实时转码失败 id={seg.sid} camera={seg.cam} ss={ss:.2f} dur={dur:.2f} "
+                f"height={height} encoder={self.app.encoder.mode}/{self.app.encoder.active} "
+                f"path={seg.path}")
             return self._err(500, "转码失败：解码器没有输出")
 
         self.send_response(200)
@@ -5608,123 +6514,114 @@ class Handler(BaseHTTPRequestHandler):
             if sent > 8192 and height is None:
                 self.app.encoder.schedule_cache(seg)   # 默认清晰度播过的顺手转好，下次秒开
 
-    def _api_export(self, q):
-        day = q.get("date", "")
-        if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", day):
-            return self._err(400, "date 需为 YYYY-MM-DD")
-        segs = (self.app.index.day_segments(day)
-                if (self.app.index and self.app.root_allowed()) else [])
-        if not segs:
-            return self._err(404, "该日期没有录像")
-        if not FFMPEG:
-            return self._err(500, "未找到 ffmpeg")
+    # -- 导出视频（NAS 本地异步合并 + 记录 + 自动清理）--------------------
+    def _api_export_legacy(self, q):
+        return self._err(410, "导出接口已升级：请在前端页面使用新的导出视频任务（POST /api/exports）")
 
-        lo = parse_rel_time(q.get("from", ""))
-        hi = parse_rel_time(q.get("to", ""))
-        lo = 0 if lo is None else lo
-        hi = 86399 if hi is None else hi
-        if hi <= lo:
-            return self._err(400, "结束时间需晚于开始时间")
-
-        picked = [s for s in segs if lo <= s.rel <= hi]
-        if not picked:
-            return self._err(404, "该区间没有录像")
-        if len(picked) > 720:
-            return self._err(400, "区间过大，请缩小到 6 小时以内")
-
-        enc = self.app.encoder
-        listfile = enc.cache_dir / f"concat-{os.getpid()}-{int(time.time() * 1000)}.txt"
-        lines = ["ffconcat version 1.0"]
-        for s in picked:
-            lines.append("file '" + s.path.replace("'", r"'\''") + "'")
-        listfile.write_text("\n".join(lines) + "\n", "utf-8")
-
-        mode = enc.active
-        proc = None
-        first = b""
-        for hw in enc.hw_attempts():
-            cmd = enc.ffmpeg_head(mode)
-            cmd += enc.decode_args(mode, hw)
-            cmd += [
-                "-f", "concat", "-safe", "0", "-i", str(listfile),
-                "-map", "0:v:0", "-map", "0:a:0?",
-            ]
-            cmd += enc.encode_args(mode)
-            cmd += [
-                "-c:a", "aac", "-b:a", "96k",
-                "-movflags", "frag_keyframe+empty_moov+default_base_moof",
-                "-f", "mp4", "pipe:1",
-            ]
-            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE,
-                                    stderr=subprocess.DEVNULL,
-                                    creationflags=CREATE_NO_WINDOW)
-            try:
-                first = proc.stdout.read(262144) if proc.stdout is not None else b""
-            except (OSError, ValueError):
-                first = b""
-            if first:
-                break
-            try:
-                if proc.poll() is None:
-                    proc.kill()
-                proc.wait(timeout=3)
-            except Exception:
-                pass
-            proc = None
-        if proc is None or not first:
-            listfile.unlink(missing_ok=True)
-            return self._err(500, "导出失败：解码器没有输出")
-
-        name = f"{day}_{q.get('from', '0000')}-{q.get('to', '2400')}.mp4".replace(":", "")
-        self.send_response(200)
-        self.send_header("Content-Type", "video/mp4")
-        self.send_header("Content-Disposition",
-                         f"attachment; filename*=UTF-8''{urllib.parse.quote(name)}")
-        self.close_connection = True
-        self.end_headers()
+    def _api_exports_list(self, q):
         try:
-            self.wfile.write(first)
-            assert proc.stdout is not None
-            while True:
-                chunk = proc.stdout.read(262144)
-                if not chunk:
-                    break
-                self.wfile.write(chunk)
-        except (BrokenPipeError, ConnectionResetError):
-            pass
-        finally:
-            try:
-                proc.kill()
-            except Exception:
-                pass
-            listfile.unlink(missing_ok=True)
+            state = self.app.exports.state(cleanup=True)
+        except Exception as exc:
+            self.app.logs.error(f"读取导出记录失败: {type(exc).__name__}: {exc}\n{traceback.format_exc()}")
+            return self._err(500, f"读取导出记录失败：{exc}")
+        self._json(state)
+
+    def _api_exports_create(self):
+        try:
+            data = self._read_json_body(limit=65536)
+            rec = self.app.exports.create(
+                camera=str(data.get("camera") or "").strip(),
+                start=str(data.get("start") or "").strip(),
+                end=str(data.get("end") or "").strip(),
+            )
+            self._json({"ok": True, "record": rec, "state": self.app.exports.state(cleanup=False)})
+        except ValueError as exc:
+            return self._err(400, str(exc))
+        except RuntimeError as exc:
+            return self._err(409, str(exc))
+        except Exception as exc:
+            self.app.logs.error(f"创建导出任务失败: {type(exc).__name__}: {exc}\n{traceback.format_exc()}")
+            return self._err(500, f"创建导出任务失败：{exc}")
+
+    def _api_exports_download(self, q):
+        rec_id = str(q.get("id") or "").strip()
+        try:
+            path, filename = self.app.exports.download_info(rec_id)
+        except KeyError as exc:
+            return self._err(404, str(exc).strip("'"))
+        except FileNotFoundError as exc:
+            return self._err(404, str(exc))
+        except RuntimeError as exc:
+            return self._err(409, str(exc))
+        except Exception as exc:
+            self.app.logs.error(f"下载导出文件失败 id={rec_id}: {type(exc).__name__}: {exc}")
+            return self._err(500, f"下载失败：{exc}")
+        self.app.logs.info(f"下载导出文件 id={rec_id} file={filename}")
+        return self._serve_file(path, "video/mp4", download=filename)
+
+    def _api_exports_delete(self):
+        try:
+            data = self._read_json_body(limit=16384)
+            rec_id = str(data.get("id") or "").strip()
+            state = self.app.exports.delete(rec_id)
+            self._json({"ok": True, "state": state})
+        except ValueError as exc:
+            return self._err(400, str(exc))
+        except KeyError as exc:
+            return self._err(404, str(exc).strip("'"))
+        except RuntimeError as exc:
+            return self._err(409, str(exc))
+        except Exception as exc:
+            self.app.logs.error(f"删除导出文件失败: {type(exc).__name__}: {exc}\n{traceback.format_exc()}")
+            return self._err(500, f"删除导出文件失败：{exc}")
+
+    def _api_exports_config(self):
+        try:
+            data = self._read_json_body(limit=16384)
+            state = self.app.exports.update_keep_days(data.get("keep_days"))
+            self._json({"ok": True, "state": state})
+        except ValueError as exc:
+            return self._err(400, str(exc))
+        except Exception as exc:
+            self.app.logs.error(f"保存导出设置失败: {type(exc).__name__}: {exc}\n{traceback.format_exc()}")
+            return self._err(500, f"保存导出设置失败：{exc}")
 
     def log_message(self, fmt, *args):
-        if "/api/stream" in self.path or "/api/media" in self.path:
-            return
         try:
             line = fmt % args
         except Exception:
             line = str(fmt)
-        sys.stderr.write("[%s] %s\n" % (self.log_date_time_string(), line))
         m = re.match(
             r'"(?P<method>[A-Z]+)\s+(?P<target>\S+)(?:\s+HTTP/[\d.]+)?"\s+(?P<status>\d{3})',
             line)
-        if not m:
-            return
-        try:
-            status = int(m.group("status"))
-            raw_path = urllib.parse.urlsplit(m.group("target")).path
-            target_path = strip_base_path(urllib.parse.unquote(raw_path))
-        except Exception:
+        status = None
+        raw_path = ""
+        target_path = ""
+        if m:
+            try:
+                status = int(m.group("status"))
+                raw_path = urllib.parse.urlsplit(m.group("target")).path
+                target_path = strip_base_path(urllib.parse.unquote(raw_path))
+            except Exception:
+                status = None
+        # 正常流媒体/轮询请求不写日志，避免刷屏；但出错（>=400）都要记录，便于排障
+        noisy = ("/api/stream", "/api/media", "/api/thumb", "/api/prepare",
+                 "/api/status", "/api/scan", "/api/logs")
+        if status is not None and status < 400:
+            if target_path in ("/api/stream", "/api/media", "/api/thumb", "/api/prepare",
+                               "/api/status", "/api/scan", "/api/logs"):
+                return
+            if m and m.group("method") == "GET" and target_path in ("/api/exports", "/api/maintenance"):
+                return
+        if target_path == "/api/stream" or target_path == "/api/media":
+            if status is None or status < 400:
+                return
+        sys.stderr.write("[%s] %s\n" % (self.log_date_time_string(), line))
+        if status is None or not m:
             return
         if not target_path.startswith("/api/"):
             if status >= 400:
                 self._log_http(m.group("method"), "/static", status)
-            return
-        skip = ("/api/stream", "/api/media", "/api/thumb", "/api/prepare",
-                "/api/status", "/api/scan", "/api/logs")
-        if any(target_path == s or target_path.startswith(s + "/") for s in skip):
             return
         self._log_http(m.group("method"), target_path, status)
 
@@ -5806,6 +6703,7 @@ def main(argv=None) -> int:
         f"服务启动 v{VERSION} 平台={platform.system()} {platform.release()} "
         f"Python={platform.python_version()}")
     app.logs.info(f"缓存目录: {cache_dir}")
+    app.logs.info(f"ffmpeg={FFMPEG or '(缺失)'} ffprobe={FFPROBE or '(缺失)'} 日志目录={app.logs.path.parent}")
     app.logs.info(
         f"编码方式: {app.encoder.mode} 实际={app.encoder.active} "
         f"硬件解码={'开' if app.encoder.hwdecode else '关'}")
@@ -5858,6 +6756,7 @@ def main(argv=None) -> int:
         app.logs.info("尚未选择录像目录")
 
     app.maintenance.start_scheduler()
+    app.exports.start_housekeeping()
 
     handler = type("BoundHandler", (Handler,), {"app": app})
     socket_path = None

@@ -47,7 +47,7 @@ from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-VERSION = "2.2.1"
+VERSION = "2.2.2"
 
 
 def base_path() -> str:
@@ -5314,6 +5314,63 @@ class ExportManager:
             f"片段={len(segs)} 文件={rec['filename']}")
         return self._public_record(rec)
 
+    def retry(self, rec_id: str) -> dict:
+        """重新排队失败的导出任务：沿用原记录与文件名，不新增重复条目。"""
+        rid = str(rec_id or "").strip()
+        with self.lock:
+            rec = next((r for r in self.records if r.get("id") == rid), None)
+            if rec is None:
+                raise KeyError("导出记录不存在")
+            if rec.get("status") != "error":
+                raise RuntimeError("只有失败的导出任务可以重试")
+            camera = str(rec.get("camera") or "")
+            start_ts = int(rec.get("start_ts") or 0)
+            end_ts = int(rec.get("end_ts") or 0)
+        if not FFMPEG:
+            raise RuntimeError("未找到 ffmpeg，无法重试导出")
+        mt_running = getattr(getattr(self.app, "maintenance", None), "running", None)
+        if mt_running:
+            raise RuntimeError("定时任务执行中，请稍候再重试导出")
+        segs = self._collect_segments(camera, start_ts, end_ts)
+        if not segs:
+            raise ValueError("所选时间范围内已没有可用录像片段，无法重试")
+        if len(segs) > EXPORT_MAX_SEGMENTS:
+            raise ValueError(f"时间范围内片段过多（{len(segs)} 个，上限 {EXPORT_MAX_SEGMENTS}）")
+        try:
+            if free_bytes(self.dir) < 128 * 1024 * 1024:
+                raise RuntimeError("导出目录所在磁盘剩余空间不足 128 MB")
+        except OSError:
+            pass
+        with self.lock:
+            rec = next((r for r in self.records if r.get("id") == rid), None)
+            if rec is None:
+                raise KeyError("导出记录不存在")
+            if rec.get("status") != "error":
+                raise RuntimeError("只有失败的导出任务可以重试")
+            active = sum(1 for r in self.records if r.get("status") in ("queued", "running"))
+            if active >= 5:
+                raise RuntimeError("同时进行的导出任务过多，请等待完成后再重试")
+            now = int(time.time())
+            rec.update(
+                status="queued", progress=0, message="排队等待合并…", error="",
+                size=0, segments=len(segs),
+                started_ts=0, finished_ts=0, expires_ts=0, expired_ts=0, deleted_ts=0,
+                retry_count=int(rec.get("retry_count") or 0) + 1, retried_ts=now)
+            out = self._public_record(rec)
+            # 重试记录移到最前面，方便马上看到进度
+            try:
+                self.records.remove(rec)
+            except ValueError:
+                pass
+            self.records.insert(0, rec)
+            self._save_locked()
+        self.ensure_worker()
+        self._queue.put(rid)
+        self.app.logs.info(
+            f"导出任务重试 id={rid} camera={camera or '全部'} 范围={rec.get('start_text')}~{rec.get('end_text')} "
+            f"片段={len(segs)} 文件={rec.get('filename')} 第{out.get('retry_count')}次")
+        return out
+
     def _prune_locked(self) -> None:
         if len(self.records) <= EXPORT_RECORD_LIMIT:
             return
@@ -5847,6 +5904,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._api_exports_create()
             if path == "/api/exports/delete":
                 return self._api_exports_delete()
+            if path == "/api/exports/retry":
+                return self._api_exports_retry()
             if path == "/api/exports/config":
                 return self._api_exports_config()
             return self._err(404, "未知路径")
@@ -6592,6 +6651,21 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as exc:
             self.app.logs.error(f"删除导出文件失败: {type(exc).__name__}: {exc}\n{traceback.format_exc()}")
             return self._err(500, f"删除导出文件失败：{exc}")
+
+    def _api_exports_retry(self):
+        try:
+            data = self._read_json_body(limit=16384)
+            rec = self.app.exports.retry(str(data.get("id") or "").strip())
+            self._json({"ok": True, "record": rec, "state": self.app.exports.state(cleanup=False)})
+        except ValueError as exc:
+            return self._err(400, str(exc))
+        except KeyError as exc:
+            return self._err(404, str(exc).strip("'"))
+        except RuntimeError as exc:
+            return self._err(409, str(exc))
+        except Exception as exc:
+            self.app.logs.error(f"重试导出任务失败: {type(exc).__name__}: {exc}\n{traceback.format_exc()}")
+            return self._err(500, f"重试导出任务失败：{exc}")
 
     def _api_exports_config(self):
         try:

@@ -46,6 +46,7 @@
     multiAdd: $("#multiAdd"), multiGrid: $("#multiGrid"),
     refresh: $("#btnRefresh"),
     side: $("#side"), sideOpen: $("#btnSideOpen"), sideClose: $("#btnSideClose"),
+    appVersion: $("#appVersion"),
     // 文件夹选择器
     fsModal: $("#fsModal"), fsDrives: $("#fsDrives"), fsPath: $("#fsPath"),
     fsList: $("#fsList"), fsUp: $("#fsUp"), fsRecent: $("#fsRecent"),
@@ -289,6 +290,10 @@
 
   function renderStats() {
     const st = (S.cfg && S.cfg.stats) || {};
+    if (el.appVersion) {
+      el.appVersion.textContent = S.cfg && S.cfg.version ? `版本 ${S.cfg.version}` : "版本 —";
+      if (S.cfg && S.cfg.version) el.appVersion.title = `摄像头回放台 v${S.cfg.version}`;
+    }
     const list = cameraList();
     const cams = list.map((c) => c.name);
     ensureCurrentCamera();
@@ -2436,6 +2441,9 @@
       const del = canDel
         ? `<button class="pill ex-del" type="button" data-id="${idAttr}" data-name="${esc(r.filename || "")}">删除文件</button>`
         : "";
+      const retry = status === "error"
+        ? `<button class="pill on ex-retry" type="button" data-id="${idAttr}">重试</button>`
+        : "";
       return `<article class="ex-rec ex-rec-${esc(status)}" data-id="${idAttr}">
         <div class="ex-rec-head">
           <div class="ex-rec-title">
@@ -2449,9 +2457,29 @@
         <div class="ex-rec-meta">${parts.map((t) => `<span>${t}</span>`).join("")}</div>
         ${status === "error" && r.error ? `<p class="ex-rec-err">${esc(r.error)}</p>` : ""}
         ${(!active && (status === "expired" || status === "deleted")) ? `<p class="ex-rec-msg">${esc(r.message || label)}</p>` : ""}
-        <div class="ex-rec-actions">${dl}${del}${dl || del ? "" : `<span class="ex-rec-msg">${status === "done" ? (r.message || "文件不可用") : ""}</span>`}</div>
+        <div class="ex-rec-actions">${retry}${dl}${del}${retry || dl || del ? "" : `<span class="ex-rec-msg">${status === "done" ? (r.message || "文件不可用") : ""}</span>`}</div>
       </article>`;
     }).join("");
+    el.exRecords.querySelectorAll(".ex-retry").forEach((btn) => {
+      btn.onclick = async () => {
+        if (!btn.dataset.id) return;
+        btn.disabled = true;
+        exSetMsg("正在重新排队导出任务…");
+        try {
+          const res = await api("/api/exports/retry", {
+            method: "POST", headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ id: btn.dataset.id }),
+          });
+          if (res && res.state) exApplyState(res.state);
+          exSetMsg("已重新排队导出任务，正在 NAS 本地合并；完成后可在下方记录下载。", "ok");
+          await exLoad(true);
+          exStartPolling();
+        } catch (e) {
+          exSetMsg(`重试失败：${e.message}`, "err");
+          btn.disabled = false;
+        }
+      };
+    });
     el.exRecords.querySelectorAll(".ex-del").forEach((btn) => {
       btn.onclick = async () => {
         if (!btn.dataset.id) return;

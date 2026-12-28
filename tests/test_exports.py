@@ -348,6 +348,47 @@ class ExportsTest(unittest.TestCase):
         self.assertFalse(part.exists())
         self.assertFalse((self.em.dir / ".part-abc.mp4").exists())
 
+    # -- 失败导出记录重试 ---------------------------------------------------
+    def test_retry_failed_export_record(self):
+        with mock.patch.object(server, "FFMPEG", "ffmpeg"), \
+                mock.patch.object(self.em, "ensure_worker", lambda: None):
+            bad = self.em.create("客厅", "2026-01-01 23:59:00", "2026-01-02 00:02:00")
+        now = int(time.time())
+        self.em._update(bad["id"], status="error", progress=100,
+                        message="合并失败", error="合并输出文件校验失败",
+                        finished_ts=now, started_ts=now - 5)
+        put_calls = []
+        with mock.patch.object(server, "FFMPEG", "ffmpeg"), \
+                mock.patch.object(self.em, "ensure_worker", lambda: None), \
+                mock.patch.object(self.em._queue, "put", side_effect=put_calls.append):
+            code, _, res = self._json_req("POST", "/api/exports/retry", {"id": bad["id"]})
+        self.assertEqual(code, 200, res)
+        rec = next(r for r in res["state"]["records"] if r["id"] == bad["id"])
+        self.assertEqual(rec["status"], "queued")
+        self.assertEqual(rec["progress"], 0)
+        self.assertEqual(rec["error"], "")
+        self.assertEqual(rec["message"], "排队等待合并…")
+        self.assertEqual(rec["retry_count"], 1)
+        self.assertEqual(rec["filename"], bad["filename"])
+        self.assertGreaterEqual(rec["segments"], 1)
+        self.assertEqual(res["state"]["records"][0]["id"], bad["id"])
+        self.assertEqual(put_calls, [bad["id"]])
+        self.assertEqual(len([r for r in self.em.records if r["id"] == bad["id"]]), 1)
+
+        # 非失败记录不能重试；不存在的记录返回 404
+        done_id, _ = self._make_done_record()
+        code, _, err = self._json_req("POST", "/api/exports/retry", {"id": done_id})
+        self.assertEqual(code, 409, err)
+        self.assertIn("只有失败", err["error"])
+        code, _, err = self._json_req("POST", "/api/exports/retry", {"id": "nope"})
+        self.assertEqual(code, 404, err)
+        # 缺少可用片段时返回 400
+        self.em._update(bad["id"], status="error", error="旧错误", finished_ts=now)
+        with mock.patch.object(self.em, "_collect_segments", return_value=[]):
+            code, _, err = self._json_req("POST", "/api/exports/retry", {"id": bad["id"]})
+        self.assertEqual(code, 400, err)
+        self.assertIn("没有可用录像片段", err["error"])
+
     # -- HTTP 接口全流程 + 诊断包 + 配置保留天数 ---------------------------
     def test_http_export_flow_diagnostics_and_config(self):
         def fake_copy(listfile, tmp):

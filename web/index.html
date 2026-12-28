@@ -58,6 +58,7 @@
       <button class="ghost-btn only-mobile" id="btnCamerasSide" type="button">目录与摄像头</button>
       <button class="ghost-btn only-mobile" id="btnMaintenanceSide" type="button">录像维护</button>
       <button class="ghost-btn only-mobile" id="btnSettingsSide" type="button">设置与日志</button>
+      <button class="ghost-btn only-mobile" id="btnHelpSide" type="button">使用帮助</button>
       <button class="ghost-btn" id="btnFolder2">设置绑定目录</button>
       <button class="ghost-btn" id="btnRefresh">重新扫描</button>
     </div>
@@ -91,6 +92,7 @@
               <rect x="7" y="7" width="10" height="10" rx="2"/>
               <path d="M9 3v3M15 3v3M9 18v3M15 18v3M3 9h3M3 15h3M18 9h3M18 15h3"/>
             </svg>
+            <span class="enc-label">转码</span>
             <span class="enc-btn-text" id="encoderBtnText">自动</span>
             <span class="enc-caret" aria-hidden="true">▾</span>
           </button>
@@ -104,40 +106,56 @@
             <p class="enc-note">选择会立即保存，新播放的片段和导出视频使用该方式；硬件模式会同时启用硬件解码，失败时自动回退到软件解码或 CPU。</p>
           </div>
         </div>
-        <button class="icon-btn" id="btnCameras" type="button" title="目录与摄像头设置" aria-label="目录与摄像头设置">
-          <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor"
+        <span class="top-sep" aria-hidden="true"></span>
+        <button class="icon-btn action-btn" id="btnCameras" type="button" title="目录与摄像头设置" aria-label="目录与摄像头设置">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor"
                stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <rect x="3" y="6" width="18" height="14" rx="2.5"/>
             <circle cx="12" cy="13" r="3.2"/>
             <path d="M8 6l1.4-2h5.2L16 6"/>
           </svg>
+          <span class="tb-label">摄像头</span>
         </button>
-        <button class="icon-btn" id="btnMaintenance" type="button" title="录像维护（压缩 / 清理 / 迁移）" aria-label="录像维护">
-          <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor"
+        <button class="icon-btn action-btn" id="btnMaintenance" type="button" title="录像维护（压缩 / 清理 / 迁移）" aria-label="录像维护">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor"
                stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <path d="M4 7h8M16 7h4M4 12h3M11 12h9M4 17h9M17 17h3"/>
             <circle cx="14" cy="7" r="2"/><circle cx="9" cy="12" r="2"/><circle cx="15" cy="17" r="2"/>
           </svg>
+          <span class="tb-label">录像维护</span>
         </button>
-        <button class="icon-btn" id="btnSettings" type="button" title="设置与日志（配置备份 / 重置 / 日志）" aria-label="设置与日志">
-          <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor"
+        <button class="icon-btn action-btn" id="btnSettings" type="button" title="设置与日志（配置备份 / 重置 / 日志）" aria-label="设置与日志">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor"
                stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <circle cx="12" cy="12" r="3"/>
             <path d="M19.4 15a1.7 1.7 0 0 0 .34 1.88l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.7 1.7 0 0 0-1.88-.34 1.7 1.7 0 0 0-1 1.55V21a2 2 0 1 1-4 0v-.09a1.7 1.7 0 0 0-1.11-1.55 1.7 1.7 0 0 0-1.88.34l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.7 1.7 0 0 0 4.6 15a1.7 1.7 0 0 0-1.55-1H3a2 2 0 1 1 0-4h.09A1.7 1.7 0 0 0 4.64 8.9a1.7 1.7 0 0 0-.34-1.88l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.7 1.7 0 0 0 9 4.6a1.7 1.7 0 0 0 1-1.55V3a2 2 0 1 1 4 0v.09a1.7 1.7 0 0 0 1 1.55 1.7 1.7 0 0 0 1.88-.34l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.7 1.7 0 0 0 19.4 9c.14.5.56.87 1.07 1H21a2 2 0 1 1 0 4h-.09c-.51.13-.93.5-1.07 1Z"/>
           </svg>
+          <span class="tb-label">设置</span>
         </button>
-        <button class="icon-btn" id="btnStandalone" title="在新页面独立打开回放台" aria-label="独立页面打开">
-          <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor"
+        <button class="icon-btn action-btn" id="btnHelp" type="button" title="使用帮助与操作说明" aria-label="使用帮助">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor"
+               stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="9"/>
+            <path d="M9.6 9.3a2.5 2.5 0 1 1 4.2 1.9c-.9.7-1.4 1.3-1.4 2.3"/>
+            <circle cx="12" cy="17" r=".9" fill="currentColor" stroke="none"/>
+          </svg>
+          <span class="tb-label">帮助</span>
+        </button>
+        <span class="top-sep" aria-hidden="true"></span>
+        <button class="icon-btn action-btn action-secondary" id="btnStandalone" title="在新页面独立打开回放台" aria-label="独立页面打开">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor"
                stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <path d="M14 4h6v6"/><path d="M20 4 10 14"/>
             <path d="M19 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1h5"/>
           </svg>
+          <span class="tb-label">独立打开</span>
         </button>
-        <button class="icon-btn" id="btnExport" title="导出为单个 mp4" aria-label="导出视频">
-          <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor"
+        <button class="icon-btn action-btn action-secondary" id="btnExport" title="导出为单个 mp4" aria-label="导出视频">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor"
                stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <path d="M12 3v12"/><path d="m7 10 5 5 5-5"/><path d="M4 20h16"/>
           </svg>
+          <span class="tb-label">导出视频</span>
         </button>
       </div>
     </header>
@@ -299,28 +317,61 @@
 <!-- 录像维护 -->
 <div class="modal-mask" id="mtModal" hidden>
   <div class="modal mt-modal" role="dialog" aria-modal="true" aria-labelledby="mtTitle">
-    <header class="mt-head">
+<header class="mt-head">
       <div class="mt-head-txt">
         <h3 id="mtTitle">录像维护</h3>
-        <p class="mt-lead">所有操作默认关闭。压缩、清理、迁移按摄像头分别设置、分别执行；涉及原始录像的操作会先列出清单，确认后才执行。</p>
+        <p class="mt-lead">按摄像头设置定时压缩、清理或迁移；所有操作先出清单，确认后再执行。</p>
         <p class="mt-clock" id="mtServerTime">执行时间跟随 NAS 本地时间</p>
       </div>
-      <button class="icon-btn" id="mtClose" type="button" title="关闭" aria-label="关闭录像维护">✕</button>
+      <div class="mt-head-act">
+        <button class="pill mt-help-btn" id="mtHelpBtn" type="button" title="查看录像维护使用说明">
+          <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor"
+               stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="9"/>
+            <path d="M9.6 9.3a2.5 2.5 0 1 1 4.2 1.9c-.9.7-1.4 1.3-1.4 2.3"/>
+            <circle cx="12" cy="17" r=".9" fill="currentColor" stroke="none"/>
+          </svg>
+          使用帮助
+        </button>
+        <button class="icon-btn" id="mtClose" type="button" title="关闭" aria-label="关闭录像维护">✕</button>
+      </div>
     </header>
 
     <div class="mt-cam-bar" id="mtCamBar" hidden>
-      <label for="mtCameraSelect">当前摄像头</label>
-      <select id="mtCameraSelect" aria-label="选择要设置的摄像头"></select>
+      <div class="mt-cam-pick">
+        <label for="mtCameraSelect">当前摄像头</label>
+        <select id="mtCameraSelect" aria-label="选择要设置的摄像头"></select>
+      </div>
       <span class="mt-cam-note" id="mtCamNote">每个摄像头的定时开关、时间和规则互不影响</span>
+      <button class="pill mt-cam-link" id="mtOpenCameras" type="button">调整目录与摄像头</button>
     </div>
 
     <div class="mt-tabs" role="tablist" aria-label="录像维护任务">
       <button class="mt-tab on" id="mtTabCompress" type="button" role="tab" aria-selected="true"
-              aria-controls="mtPanelCompress" data-tab="compress">定时压缩</button>
+              aria-controls="mtPanelCompress" data-tab="compress">
+        <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor"
+             stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <rect x="4" y="8" width="16" height="12" rx="2"/><path d="M3 4h18v4H3z"/><path d="M9 13h6"/>
+        </svg>
+        <span>定时压缩</span>
+      </button>
       <button class="mt-tab" id="mtTabCleanup" type="button" role="tab" aria-selected="false"
-              aria-controls="mtPanelCleanup" data-tab="cleanup" tabindex="-1">定时清理</button>
+              aria-controls="mtPanelCleanup" data-tab="cleanup" tabindex="-1">
+        <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor"
+             stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M4 7h16"/><path d="M9 7V4h6v3"/><path d="M6 7l1 13h10l1-13"/><path d="M10 11v5M14 11v5"/>
+        </svg>
+        <span>定时清理</span>
+      </button>
       <button class="mt-tab" id="mtTabMigrate" type="button" role="tab" aria-selected="false"
-              aria-controls="mtPanelMigrate" data-tab="migrate" tabindex="-1">目录迁移</button>
+              aria-controls="mtPanelMigrate" data-tab="migrate" tabindex="-1">
+        <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor"
+             stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M3 7a2 2 0 0 1 2-2h4l2 2h6a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>
+          <path d="M9 14h6M12 11l3 3-3 3"/>
+        </svg>
+        <span>目录迁移</span>
+      </button>
     </div>
 
     <div class="mt-msg" id="mtMsg" role="status" aria-live="polite" hidden></div>
@@ -345,32 +396,40 @@
         <div class="mt-row">
           <div class="mt-row-main">
             <div class="mt-row-title">定时压缩 <span class="mt-scope" id="mtCompressScope">当前摄像头</span></div>
-            <p class="mt-row-desc">低峰时段把当前摄像头未压缩的旧录像转码为 H.264，保留原文件名与时间戳。可选 CPU 或硬件编码器，先写临时文件并校验完整，压不小就保持原样。开启前建议先预览，可看到未压缩视频信息、预计节省容量与压缩率。</p>
+            <p class="mt-row-desc">在低峰时段把旧录像转码为更小的 H.264 文件，保留原文件名与时间戳；压缩失败或体积没变小时保持原样。</p>
           </div>
           <div class="mt-row-ctl">
             <span class="mt-state" id="mtCompressState">已关闭</span>
             <label class="switch"><input type="checkbox" id="mtCompressEnabled" role="switch" aria-label="每日定时压缩"><span class="switch-track" aria-hidden="true"></span></label>
           </div>
         </div>
-        <div class="mt-fields">
-          <label class="mt-field"><span>执行时间</span><input type="time" id="mtCompressTime"></label>
-          <label class="mt-field"><span>仅处理早于（天）</span><input type="number" id="mtCompressAge" min="0" max="3650" step="1" inputmode="numeric"></label>
-          <label class="mt-field"><span>仅处理大于（MB）</span><input type="number" id="mtCompressMinMb" min="0" max="10240" step="1" inputmode="numeric"></label>
-          <label class="mt-field"><span>目标分辨率</span>
-            <select id="mtCompressHeight"><option value="480">480p</option><option value="720">720p</option><option value="1080">1080p</option></select>
-          </label>
-          <label class="mt-field"><span>压缩质量</span>
-            <select id="mtCompressCrf">
-              <option value="24">高（CRF 24）</option><option value="26">较高（CRF 26）</option>
-              <option value="28">均衡（CRF 28）</option><option value="30">更小（CRF 30）</option>
-            </select>
-          </label>
-          <label class="mt-field"><span>压缩编码器</span>
-            <select id="mtCompressEncoder">
-              <option value="auto">自动（优先硬件）</option>
-              <option value="cpu">CPU（libx264）</option>
-            </select>
-          </label>
+        <div class="mt-card">
+          <div class="mt-card-head"><span>执行条件</span><span class="mt-card-hint">每天定时检查，不满足条件的片段会跳过</span></div>
+          <div class="mt-fields">
+            <label class="mt-field"><span>执行时间</span><input type="time" id="mtCompressTime"></label>
+            <label class="mt-field"><span>仅处理早于（天）</span><input type="number" id="mtCompressAge" min="0" max="3650" step="1" inputmode="numeric"></label>
+            <label class="mt-field"><span>仅处理大于（MB）</span><input type="number" id="mtCompressMinMb" min="0" max="10240" step="1" inputmode="numeric"></label>
+          </div>
+        </div>
+        <div class="mt-card">
+          <div class="mt-card-head"><span>输出设置</span><span class="mt-card-hint">推荐先点下方「预览清单」查看预计节省空间</span></div>
+          <div class="mt-fields">
+            <label class="mt-field"><span>目标分辨率</span>
+              <select id="mtCompressHeight"><option value="480">480p</option><option value="720">720p</option><option value="1080">1080p</option></select>
+            </label>
+            <label class="mt-field"><span>压缩质量</span>
+              <select id="mtCompressCrf">
+                <option value="24">高（CRF 24）</option><option value="26">较高（CRF 26）</option>
+                <option value="28">均衡（CRF 28）</option><option value="30">更小（CRF 30）</option>
+              </select>
+            </label>
+            <label class="mt-field"><span>压缩编码器</span>
+              <select id="mtCompressEncoder">
+                <option value="auto">自动（优先硬件）</option>
+                <option value="cpu">CPU（libx264）</option>
+              </select>
+            </label>
+          </div>
         </div>
         <p class="mt-tip" id="mtCompressMeta">已压缩记录：—</p>
         <div class="mt-actions">
@@ -384,15 +443,16 @@
         <div class="mt-row">
           <div class="mt-row-main">
             <div class="mt-row-title">定时清理 <span class="mt-scope">当前摄像头</span></div>
-            <p class="mt-row-desc">只清理当前摄像头的录像：按“早于保留天数”或“当前摄像头录像库总大小超过上限”两条规则清理（容量上限只统计这个摄像头的录像），最旧优先。可选择移入回收目录（可恢复）或直接彻底删除（不可恢复，立即释放空间）。</p>
+            <p class="mt-row-desc">最旧优先清理当前摄像头录像；移入回收目录可恢复，彻底删除不可恢复、会立即释放空间。</p>
           </div>
           <div class="mt-row-ctl">
             <span class="mt-state" id="mtCleanupState">已关闭</span>
             <label class="switch"><input type="checkbox" id="mtCleanupEnabled" role="switch" aria-label="每日定时清理"><span class="switch-track" aria-hidden="true"></span></label>
           </div>
         </div>
-        <div class="mt-clean-grid">
-          <div class="mt-clean-row">
+        <div class="mt-card">
+          <div class="mt-card-head"><span>执行时间与清理方式</span><span class="mt-card-hint">按摄像头单独生效</span></div>
+          <div class="mt-fields mt-fields-2">
             <label class="mt-field"><span>执行时间</span><input type="time" id="mtCleanupTime"></label>
             <label class="mt-field"><span>清理方式</span>
               <select id="mtCleanupMode">
@@ -401,22 +461,24 @@
               </select>
             </label>
           </div>
-          <div class="mt-rule-block">
-            <div class="mt-clean-row">
-              <label class="mt-field"><span>保留录像（天）</span><input type="number" id="mtCleanupKeep" min="1" max="3650" step="1" inputmode="numeric"></label>
-              <label class="mt-field"><span>当前摄像头录像库上限（GB，0 不限）</span><input type="number" id="mtCleanupMaxGb" min="0" max="1000000" step="1" inputmode="numeric"></label>
-            </div>
-            <p class="mt-rule-note">满足任意一条就执行：录像早于保留天数，或当前摄像头录像库总大小超过上限。</p>
-          </div>
-          <div class="mt-rule-block" id="mtCleanupTrashRules">
-            <div class="mt-clean-row">
-              <label class="mt-field"><span>回收站保留（天）</span><input type="number" id="mtCleanupTrashDays" min="1" max="365" step="1" inputmode="numeric"></label>
-              <label class="mt-field"><span>回收站大小上限（GB，0 不限）</span><input type="number" id="mtCleanupTrashMaxGb" min="0" max="1000000" step="1" inputmode="numeric"></label>
-            </div>
-            <p class="mt-rule-note">回收站也满足任意一条就彻底清除：超过回收站保留天数，或回收站总大小超过上限（按最旧批次优先）。</p>
-          </div>
         </div>
-        <p class="mt-tip" id="mtCleanupTip">移入回收目录不会立即释放空间；回收站超过保留天数或大小上限后才会彻底清除，清理前可在下方回收站按批次恢复。</p>
+        <div class="mt-card">
+          <div class="mt-card-head"><span>清理规则</span><span class="mt-card-hint">满足任意一条就执行</span></div>
+          <div class="mt-fields mt-fields-2">
+            <label class="mt-field"><span>保留录像（天）</span><input type="number" id="mtCleanupKeep" min="1" max="3650" step="1" inputmode="numeric"></label>
+            <label class="mt-field"><span>当前摄像头录像库上限（GB，0 不限）</span><input type="number" id="mtCleanupMaxGb" min="0" max="1000000" step="1" inputmode="numeric"></label>
+          </div>
+          <p class="mt-rule-note">录像早于保留天数，或当前摄像头录像库总大小超过上限时触发清理。</p>
+        </div>
+        <div class="mt-card" id="mtCleanupTrashRules">
+          <div class="mt-card-head"><span>回收站规则</span><span class="mt-card-hint">移入回收目录时生效</span></div>
+          <div class="mt-fields mt-fields-2">
+            <label class="mt-field"><span>回收站保留（天）</span><input type="number" id="mtCleanupTrashDays" min="1" max="365" step="1" inputmode="numeric"></label>
+            <label class="mt-field"><span>回收站大小上限（GB，0 不限）</span><input type="number" id="mtCleanupTrashMaxGb" min="0" max="1000000" step="1" inputmode="numeric"></label>
+          </div>
+          <p class="mt-rule-note">回收站也满足任意一条就彻底清除：超过回收站保留天数，或总大小超过上限（按最旧批次优先）。</p>
+        </div>
+        <p class="mt-tip" id="mtCleanupTip">移入回收目录不会立即释放空间；可在下方回收站按批次恢复。</p>
         <div class="mt-actions">
           <button class="pill" id="mtCleanupPreview" type="button">预览待清理清单</button>
           <button class="pill danger-pill" id="mtCleanupRun" type="button" disabled>移入回收目录</button>
@@ -430,46 +492,52 @@
         <div class="mt-row">
           <div class="mt-row-main">
             <div class="mt-row-title">整理到新目录 <span class="mt-scope">当前摄像头</span></div>
-            <p class="mt-row-desc">把当前摄像头在活动目录里的录像归档到新目录。目录与文件名规则可自定义，默认每天一个文件夹、文件名按日期时间命名，并可选择按小时合并成一个文件。普通迁移逐个复制并校验 SHA-256 后才删除源文件；合并迁移会核对源文件在合并期间未被改写、校验合并结果可播放后才替换。失败或取消会自动回滚。完成后原目录仍保留为活动目录；新目录会自动作为归档目录关联并自动合并到当前摄像头，无需手动绑定，摄像头继续写入原目录的新录像也会和归档录像显示在同一条时间轴上。</p>
+            <p class="mt-row-desc">把旧录像归档并重命名到新目录。完成后原目录继续作为活动目录，新目录自动并入当前摄像头的时间轴，无需手动绑定。</p>
           </div>
           <div class="mt-row-ctl">
             <span class="mt-state" id="mtMigrateState">已关闭</span>
             <label class="switch"><input type="checkbox" id="mtMigrateEnabled" role="switch" aria-label="每日定时目录迁移"><span class="switch-track" aria-hidden="true"></span></label>
           </div>
         </div>
-        <div class="mt-fields mt-fields-migrate">
-          <label class="mt-field"><span>执行时间</span><input type="time" id="mtMigrateTime"></label>
-          <label class="mt-field"><span>文件合并</span>
-            <select id="mtMigrateMerge">
-              <option value="none">不合并（每个片段一个文件）</option>
-              <option value="hourly">按小时合并成一个文件</option>
-            </select>
-          </label>
+        <div class="mt-card">
+          <div class="mt-card-head"><span>定时与文件规则</span><span class="mt-card-hint">只处理最近 2 分钟内未写入的文件</span></div>
+          <div class="mt-fields mt-fields-2">
+            <label class="mt-field"><span>执行时间</span><input type="time" id="mtMigrateTime"></label>
+            <label class="mt-field"><span>文件合并</span>
+              <select id="mtMigrateMerge">
+                <option value="none">不合并（每个片段一个文件）</option>
+                <option value="hourly">按小时合并成一个文件</option>
+              </select>
+            </label>
+          </div>
+          <p class="mt-rule-note">不合并最稳妥：逐文件复制并校验后删除源文件，不重新编码，速度最快。按小时合并会把同一小时的片段拼成一个文件，适合减少文件数量；失败时会自动回滚。</p>
         </div>
-        <div class="mt-fields mt-fields-migrate mt-template-fields">
-          <label class="mt-field mt-field-wide"><span>目录模板（相对目标目录）</span>
-            <input id="mtMigrateDirTpl" type="text" spellcheck="false" autocomplete="off" placeholder="{camera}/{date_us}">
-          </label>
-          <label class="mt-field mt-field-wide"><span>文件名模板（自动加 .mp4）</span>
-            <input id="mtMigrateNameTpl" type="text" spellcheck="false" autocomplete="off" placeholder="{date_us}_{time}">
-          </label>
+        <div class="mt-card">
+          <div class="mt-card-head"><span>归档位置与命名</span><span class="mt-card-hint">先选目标目录，再设置目录与文件名模板</span></div>
+          <div class="mt-dest">
+            <div class="mt-dest-info"><span>目标目录</span><code id="mtMigrateDest">未选择</code></div>
+            <button class="pill" id="mtMigratePick" type="button">选择目录</button>
+          </div>
+          <div class="mt-fields mt-fields-migrate mt-template-fields">
+            <label class="mt-field mt-field-wide"><span>目录模板（相对目标目录）</span>
+              <input id="mtMigrateDirTpl" type="text" spellcheck="false" autocomplete="off" placeholder="{camera}/{date_us}">
+            </label>
+            <label class="mt-field mt-field-wide"><span>文件名模板（自动加 .mp4）</span>
+              <input id="mtMigrateNameTpl" type="text" spellcheck="false" autocomplete="off" placeholder="{date_us}_{time}">
+            </label>
+          </div>
+          <p class="mt-tip" id="mtMigrateLayout">&lt;目标&gt;/{camera}/{date_us}/{date_us}_{time}.mp4</p>
+          <details class="mt-more">
+            <summary>查看模板变量与迁移规则</summary>
+            <p class="mt-tpl-help">可用变量：<code>{camera}</code> 摄像头名 · <code>{date}</code> 2026-12-25 · <code>{date_us}</code> 2026_12_25 · <code>{time}</code> 14_30_00（按小时合并时为 14_00_00）· <code>{hour}</code> 14 · <code>{minute}</code> 30 · <code>{second}</code> 00 · <code>{orig}</code> 原文件名（不含扩展名）· <code>{start}</code> 时间戳。默认每天一个文件夹，文件名形如 <code>2026_12_25_14_30_00.mp4</code>。目标目录需在飞牛授权且可读写；不能与摄像头实际的录像文件夹相同或互相嵌套，但可以是查看录像总目录下同级的归档文件夹。按小时合并迁移完成后，回滚会把合并后的整段文件恢复到原目录（不会拆回逐分钟原文件）。</p>
+            <button class="link-btn" type="button" data-help="migrate">查看完整使用说明</button>
+          </details>
         </div>
-        <div class="mt-dest">
-          <div class="mt-dest-info"><span>目标目录</span><code id="mtMigrateDest">未选择</code></div>
-          <button class="pill" id="mtMigratePick" type="button">选择目录</button>
-        </div>
-        <p class="mt-tip" id="mtMigrateLayout">&lt;目标&gt;/{camera}/{date_us}/{date_us}_{time}.mp4</p>
-        <p class="mt-tip mt-tpl-help">可用变量：<code>{camera}</code> 摄像头名 · <code>{date}</code> 2026-12-25 · <code>{date_us}</code> 2026_12_25 · <code>{time}</code> 14_30_00（按小时合并时为 14_00_00）· <code>{hour}</code> 14 · <code>{minute}</code> 30 · <code>{second}</code> 00 · <code>{orig}</code> 原文件名（不含扩展名）· <code>{start}</code> 时间戳。默认每天一个文件夹，文件名形如 <code>2026_12_25_14_30_00.mp4</code>。只能选择飞牛授权且具有读写权限的目录；目标目录不能与摄像头实际的录像文件夹（如 客厅、xiaomi_camera_videos）相同或互相嵌套，但可以与查看录像总目录下的摄像头文件夹同级（例如总目录里新建的归档文件夹）。最近 2 分钟内仍在写入的文件会自动跳过。按小时合并迁移完成后，回滚会把合并后的整段文件恢复到原目录（不会拆回逐分钟原文件）。</p>
         <div class="mt-actions">
           <button class="pill" id="mtMigratePreview" type="button">预览迁移清单</button>
           <button class="pill on" id="mtMigrateRun" type="button" disabled>开始迁移</button>
         </div>
         <div class="mt-plan" id="mtMigratePlan"></div>
-        <div class="mt-sec-head"><span>录像目录与摄像头归属</span><span class="mt-sec-note">在独立设置界面中确认</span></div>
-        <div class="mt-tip">活动录像目录（可添加多个）、把多个文件夹归为同一个摄像头等设置已移到单独的「目录与摄像头」界面：扫描后可以逐个确认每个文件夹归哪个摄像头。</div>
-        <div class="mt-actions">
-          <button class="pill" id="mtOpenCameras" type="button">打开目录与摄像头设置</button>
-        </div>
         <div class="mt-sec-head"><span>迁移记录</span><span class="mt-sec-note">已完成的迁移可回滚</span></div>
         <div class="mt-list" id="mtMigrateList"></div>
       </section>
@@ -560,7 +628,18 @@
         <h3 id="stTitle">设置与日志</h3>
         <p class="st-lead">备份或恢复应用配置，或导出已脱敏的运行日志用于排查问题。所有操作都只涉及配置与日志，不会修改录像文件。</p>
       </div>
-      <button class="icon-btn" id="stClose" type="button" title="关闭" aria-label="关闭设置与日志">✕</button>
+      <div class="st-head-act">
+        <button class="pill st-help-btn" id="stHelpBtn" type="button" title="查看使用帮助">
+          <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor"
+               stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="9"/>
+            <path d="M9.6 9.3a2.5 2.5 0 1 1 4.2 1.9c-.9.7-1.4 1.3-1.4 2.3"/>
+            <circle cx="12" cy="17" r=".9" fill="currentColor" stroke="none"/>
+          </svg>
+          使用帮助
+        </button>
+        <button class="icon-btn" id="stClose" type="button" title="关闭" aria-label="关闭设置与日志">✕</button>
+      </div>
     </header>
     <div class="st-msg" id="stMsg" role="status" aria-live="polite" hidden></div>
     <div class="st-body" id="stBody">
@@ -620,6 +699,195 @@
     <footer class="st-foot">
       <span class="st-foot-meta">配置与日志仅保存在本机；日志文件会自动轮转，最多保留约 3 份历史</span>
       <button class="pill on" id="stDone" type="button">完成</button>
+    </footer>
+  </div>
+</div>
+
+<!-- 使用帮助 -->
+<div class="modal-mask" id="helpModal" hidden>
+  <div class="modal help-modal" role="dialog" aria-modal="true" aria-labelledby="helpTitle">
+    <header class="help-head">
+      <div class="help-head-txt">
+        <h3 id="helpTitle">使用帮助</h3>
+        <p class="help-lead">从绑定录像目录到回放、导出与录像维护的快速说明。</p>
+      </div>
+      <button class="icon-btn" id="helpClose" type="button" title="关闭" aria-label="关闭使用帮助">✕</button>
+    </header>
+    <div class="help-layout">
+      <nav class="help-nav" aria-label="帮助目录">
+        <button class="help-nav-btn on" type="button" data-help-nav="help-start">快速开始</button>
+        <button class="help-nav-btn" type="button" data-help-nav="help-cameras">目录与摄像头</button>
+        <button class="help-nav-btn" type="button" data-help-nav="help-playback">回放与多画面</button>
+        <button class="help-nav-btn" type="button" data-help-nav="help-maintenance">录像维护</button>
+        <button class="help-nav-btn" type="button" data-help-nav="help-compress">· 定时压缩</button>
+        <button class="help-nav-btn" type="button" data-help-nav="help-cleanup">· 定时清理</button>
+        <button class="help-nav-btn" type="button" data-help-nav="help-migrate">· 目录迁移</button>
+        <button class="help-nav-btn" type="button" data-help-nav="help-transcode">转码与导出</button>
+        <button class="help-nav-btn" type="button" data-help-nav="help-settings">设置与日志</button>
+        <button class="help-nav-btn" type="button" data-help-nav="help-faq">常见问题</button>
+      </nav>
+      <div class="help-body" id="helpBody" tabindex="0">
+        <section class="help-panel" id="help-start">
+          <h4>快速开始</h4>
+          <div class="help-card">
+            <ol class="help-steps">
+              <li><b>绑定录像目录</b>：点右上角「目录与摄像头」，先选录像目录，再确认每个文件夹归到哪个摄像头，最后点「保存绑定」。</li>
+              <li><b>选择日期回放</b>：在左侧列表选择日期；时间轴上有颜色的区段代表有录像，点击或拖动即可定位。</li>
+              <li><b>播放与导出</b>：底部按钮控制播放、前后片段、±10 秒和倍速；右上角「导出视频」可把当天或所选区段导出为一个 mp4。</li>
+            </ol>
+          </div>
+          <div class="help-card help-note">
+            <b>顶部按钮说明</b>
+            <ul>
+              <li><b>转码</b>：选择回放和导出使用的视频解码/转码方式，当前值显示在按钮上。</li>
+              <li><b>摄像头</b>：打开「目录与摄像头」，管理录像目录与摄像头归属。</li>
+              <li><b>录像维护</b>：设置定时压缩、清理与目录迁移。</li>
+              <li><b>设置</b>：打开「设置与日志」，备份/恢复/重置配置，查看和导出脱敏日志。</li>
+              <li><b>帮助</b>：打开本页。</li>
+              <li><b>独立打开 / 导出视频</b>：在新页面打开回放台，或导出视频文件。</li>
+            </ul>
+          </div>
+        </section>
+
+        <section class="help-panel" id="help-cameras">
+          <h4>目录与摄像头</h4>
+          <div class="help-card">
+            <ul class="help-list">
+              <li><b>录像目录</b>是程序扫描录像的根目录；<b>活动目录</b>是摄像头正在持续写入录像的目录，可添加多个。查看用途的目录可以只读，作为迁移目标的目录必须可写。</li>
+              <li>同名文件夹或手动填写相同名称的文件夹，会归为<b>同一个摄像头</b>，共用一条时间轴、多画面与迁移设置。</li>
+              <li>单个摄像头目录下的日期 / 小时子文件夹会自动识别为一个摄像头；修改绑定后需要保存并重新扫描才会生效。</li>
+              <li>如果之前绑定过旧目录，新增归档目录不会影响原来的活动目录，两者会合并显示。</li>
+            </ul>
+          </div>
+        </section>
+
+        <section class="help-panel" id="help-playback">
+          <h4>回放与多画面</h4>
+          <div class="help-card">
+            <b>时间轴</b>
+            <ul class="help-list">
+              <li>底部主时间轴显示一整天，按小时标尺刻度；可用两侧按钮缩放、适配或折叠时间轴。</li>
+              <li>缺口处代表该时段没有录像；点击「下一段 / 上一段」会跳到相邻的录像片段。</li>
+            </ul>
+          </div>
+          <div class="help-card">
+            <b>键盘快捷键</b>
+            <div class="help-keys">
+              <span><kbd>空格</kbd> 播放 / 暂停</span>
+              <span><kbd>←</kbd> / <kbd>→</kbd> 上一段 / 下一段</span>
+              <span><kbd>J</kbd> / <kbd>L</kbd> 后退 / 前进 10 秒</span>
+              <span><kbd>F</kbd> 全屏</span>
+              <span><kbd>M</kbd> 静音</span>
+              <span><kbd>1</kbd> <kbd>2</kbd> <kbd>4</kbd> <kbd>8</kbd> 对应倍速</span>
+            </div>
+          </div>
+          <div class="help-card">
+            <b>多画面</b>
+            <ul class="help-list">
+              <li>点「多画面」可同时查看最多 8 路摄像头，底部主时间轴同步控制所有画面。</li>
+              <li>把鼠标移到某一路画面上（或键盘聚焦），会浮出该画面的独立控制条；拖动其小时间轴后该画面进入独立状态，可点「跟随底部」重新同步。</li>
+            </ul>
+          </div>
+        </section>
+
+        <section class="help-panel" id="help-maintenance">
+          <h4>录像维护</h4>
+          <div class="help-card">
+            <ul class="help-list">
+              <li>压缩、清理、迁移按<b>摄像头分别设置</b>，默认全部关闭；修改后立即保存。</li>
+              <li>每个任务都有「预览清单」和「开始执行」两步：先看清单与预计结果，再手动执行；开启定时后也会按设定时间自动执行。</li>
+              <li>手动执行一次或定时任务运行记录都会显示在「最近操作」，失败原因也会记录在对应列表里。</li>
+            </ul>
+          </div>
+        </section>
+
+        <section class="help-panel" id="help-compress">
+          <h4>定时压缩</h4>
+          <div class="help-card">
+            <ul class="help-list">
+              <li>在低峰时段把旧录像转码为更小的 H.264 文件，保留原文件名与时间戳，播放和导出无需改变。</li>
+              <li><b>执行条件</b>：只处理早于指定天数且大于指定体积的片段；设置为 0 表示不限制。</li>
+              <li><b>输出设置</b>：目标分辨率越低、CRF 越大，文件越小但画质越低；建议先用「预览清单」查看预计节省容量与压缩率。</li>
+              <li>压缩会先写临时文件并校验完整；如果压缩失败或体积没有变小，原文件保持不变。</li>
+            </ul>
+          </div>
+        </section>
+
+        <section class="help-panel" id="help-cleanup">
+          <h4>定时清理</h4>
+          <div class="help-card">
+            <ul class="help-list">
+              <li><b>清理规则</b>满足任意一条就执行：录像早于保留天数，或当前摄像头录像库总大小超过上限；最旧优先清理。</li>
+              <li><b>移入回收目录</b>：可恢复，但不会立即释放空间；回收站也超过保留天数或大小上限后会彻底清除。</li>
+              <li><b>彻底删除</b>：不可恢复，会立即释放空间，执行前请确认预览清单。</li>
+              <li>回收站按批次列出，可在「定时清理」页下方恢复或彻底删除。</li>
+            </ul>
+          </div>
+        </section>
+
+        <section class="help-panel" id="help-migrate">
+          <h4>目录迁移</h4>
+          <div class="help-card">
+            <ul class="help-list">
+              <li>把当前摄像头在活动目录中的录像整理到新目录，并按模板重命名；完成后原目录仍为活动目录，新目录自动并入当前摄像头的时间轴。</li>
+              <li><b>目标目录</b>需在飞牛授权且可读写，不能与摄像头实际录像文件夹相同或互相嵌套，但可以是录像总目录下同级的归档文件夹。</li>
+              <li><b>不合并</b>（推荐）：逐片段复制并校验 SHA-256 后再删除源文件，不重新编码、速度最快，也最稳妥。</li>
+              <li><b>按小时合并</b>：将同一小时的片段无损拼接为一个文件，减少文件数量；写入中的文件（最近 2 分钟）会自动跳过。拼接失败或结果异常时会自动改用重新编码，仍失败则回滚。</li>
+              <li>迁移失败或取消会自动回滚并清理本次产生的空目录；源录像仍保留在原处。迁移记录中可查看失败原因，已完成的迁移支持回滚。</li>
+              <li><b>模板变量</b>：<code>{camera}</code> 摄像头名、<code>{date}</code> 2026-12-25、<code>{date_us}</code> 2026_12_25、<code>{time}</code> 14_30_00、<code>{hour}</code>、<code>{minute}</code>、<code>{second}</code>、<code>{orig}</code> 原文件名、<code>{start}</code> 时间戳。</li>
+            </ul>
+          </div>
+        </section>
+
+        <section class="help-panel" id="help-transcode">
+          <h4>转码与导出</h4>
+          <div class="help-card">
+            <ul class="help-list">
+              <li>右上角「转码」用于选择播放和导出使用的编解码方式，修改后立即保存，对之后播放的片段和导出生效。</li>
+              <li><b>自动</b>会优先使用硬件加速；也可以手动指定硬件或 CPU。硬件解码失败时会自动回退到软件解码。</li>
+              <li>导出时会把当前选择的区段拼接为一个 mp4；导出期间请保持页面打开。</li>
+            </ul>
+          </div>
+        </section>
+
+        <section class="help-panel" id="help-settings">
+          <h4>设置与日志</h4>
+          <div class="help-card">
+            <ul class="help-list">
+              <li><b>导出配置</b>：保存为 JSON，包含录像目录、摄像头归属、转码方式与录像维护设置；<b>包含本地路径</b>，请妥善保管。</li>
+              <li><b>导入配置</b>：校验后恢复配置，录像文件与历史不会被修改。</li>
+              <li><b>重置配置</b>：恢复默认设置，<b>不会删除磁盘上的录像、日志、维护历史与压缩统计</b>；扫描或维护任务运行期间无法重置。</li>
+              <li><b>运行日志</b>：界面查看和导出都会自动脱敏（目录路径、摄像头名称、IP 等会被隐藏），用于排查问题。</li>
+            </ul>
+          </div>
+        </section>
+
+        <section class="help-panel" id="help-faq">
+          <h4>常见问题</h4>
+          <div class="help-card">
+            <details class="help-faq" open>
+              <summary>迁移失败后目标目录是空的，录像丢了吗？</summary>
+              <p>没有丢。失败或取消会自动回滚，源录像仍在原目录。若目标目录里只剩记录文件或空文件夹，属于旧版本的清理问题，升级到 2.1.3 及以上后重新迁移即可；迁移记录里可查看具体失败原因。</p>
+            </details>
+            <details class="help-faq">
+              <summary>为什么某个日期看不到录像？</summary>
+              <p>先确认该摄像头已在「目录与摄像头」中绑定且重新扫描完成；再检查时间轴对应时段是否有录像区段。若当天是空的，可能是设备当时未写入或已被清理。</p>
+            </details>
+            <details class="help-faq">
+              <summary>清理后磁盘空间没有变多？</summary>
+              <p>清理方式为「移入回收目录」时，文件仍占用空间，需等回收站超过保留天数或大小上限自动清除，或在回收站手动彻底删除。选择「彻底删除」会立即释放。</p>
+            </details>
+            <details class="help-faq">
+              <summary>播放卡顿或黑屏怎么办？</summary>
+              <p>在顶部「转码」中切换解码方式：硬件模式更省 CPU，若设备不支持或驱动异常，切到 CPU（软件解码）通常可以恢复。</p>
+            </details>
+          </div>
+        </section>
+      </div>
+    </div>
+    <footer class="help-foot">
+      <span>提示：按 Esc 或点击空白处关闭本页</span>
+      <button class="pill on" id="helpDone" type="button">知道了</button>
     </footer>
   </div>
 </div>

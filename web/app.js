@@ -93,6 +93,12 @@
     stImportInput: $("#stImportInput"), stResetConfig: $("#stResetConfig"),
     stLogNotice: $("#stLogNotice"), stLogsRefresh: $("#stLogsRefresh"),
     stLogsExport: $("#stLogsExport"), stLogsMeta: $("#stLogsMeta"), stLogView: $("#stLogView"),
+    // 使用帮助
+    helpModal: $("#helpModal"), helpClose: $("#helpClose"), helpDone: $("#helpDone"),
+    helpBody: $("#helpBody"), helpNav: Array.from(document.querySelectorAll(".help-nav-btn")),
+    helpPanels: Array.from(document.querySelectorAll(".help-panel")),
+    helpBtn: $("#btnHelp"), helpBtnSide: $("#btnHelpSide"),
+    mtHelpBtn: $("#mtHelpBtn"), stHelpBtn: $("#stHelpBtn"),
     // 转码方式
     encBtn: $("#btnEncoder"), encBtnText: $("#encoderBtnText"),
     encPop: $("#encoderPop"), encStatus: $("#encoderStatus"),
@@ -130,6 +136,7 @@
            timer: null, prevFocus: null },
     settings: { open: false, busy: false, logsLoading: false, logsLoaded: false,
                 prevFocus: null, msgTimer: null, warnings: [] },
+    help: { open: false, prevFocus: null, active: "help-start", autoUntil: 0 },
     fs: { path: "", dirs: [], selected: -1, mode: "root", onPick: null, writable: false, mkdirBusy: false },
     busy: false,
     // 时间轴：view 是当前可见时间窗（秒），支持 1 分钟 ~ 24 小时缩放
@@ -2235,6 +2242,10 @@
     });
 
     document.addEventListener("keydown", (e) => {
+      if (el.helpModal && el.helpModal.hidden === false) {
+        if (e.key === "Escape") closeHelp();
+        return;
+      }
       if (el.mtConfirm && el.mtConfirm.hidden === false) {
         if (e.key === "Escape") closeMtConfirm(false);
         return;
@@ -2387,8 +2398,8 @@
     }
     if (el.mtCamNote) {
       el.mtCamNote.textContent = cur
-        ? `当前只显示并只处理摄像头「${cur}」的录像；三个定时任务按摄像头分别保存、互不影响。`
-        : "还没有绑定摄像头；任务会按全部录像处理。请先到「设置绑定目录」确认摄像头归属。";
+        ? `当前仅显示并处理「${cur}」；三个任务按摄像头分别保存`
+        : "还没有绑定摄像头；任务会按全部录像处理。请先到「目录与摄像头」确认归属。";
     }
   }
 
@@ -4225,6 +4236,90 @@
     el.stLogsExport.onclick = stExportLogs;
   }
 
+  /* ----------------------------- 使用帮助 --------------------------- */
+  function helpSetActive(id) {
+    S.help.active = id;
+    el.helpNav.forEach((b) => {
+      const on = b.dataset.helpNav === id;
+      b.classList.toggle("on", on);
+      if (on) b.setAttribute("aria-current", "true");
+      else b.removeAttribute("aria-current");
+    });
+  }
+
+  function scrollHelpPanel(id, smooth = true) {
+    const panel = document.getElementById(id);
+    if (!panel || !el.helpBody) return;
+    const top = panel.getBoundingClientRect().top - el.helpBody.getBoundingClientRect().top + el.helpBody.scrollTop - 16;
+    const reduce = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    S.help.active = id;
+    S.help.autoUntil = Date.now() + (smooth && !reduce ? 1400 : 400);
+    el.helpBody.scrollTo({ top: Math.max(0, top), behavior: smooth && !reduce ? "smooth" : "auto" });
+    helpSetActive(id);
+  }
+
+  function openHelp(section) {
+    if (!el.helpModal || !el.helpBody) return;
+    if (!S.help.open) {
+      S.help.open = true;
+      S.help.prevFocus = document.activeElement;
+      el.side.classList.remove("open");
+      el.helpModal.hidden = false;
+    }
+    let id = String(section || "").trim();
+    if (id && !id.startsWith("help-")) id = `help-${id}`;
+    if (!id || !document.getElementById(id) || !el.helpPanels.some((p) => p.id === id)) id = "help-start";
+    S.help.active = id;
+    // 等待弹窗完成布局后再定位
+    requestAnimationFrame(() => scrollHelpPanel(id, false));
+    setTimeout(() => { try { el.helpClose.focus({ preventScroll: true }); } catch (_) {} }, 40);
+  }
+
+  function closeHelp() {
+    if (!S.help.open || !el.helpModal) return;
+    S.help.open = false;
+    el.helpModal.hidden = true;
+    const f = S.help.prevFocus;
+    S.help.prevFocus = null;
+    if (f && f.focus) {
+      try { f.focus({ preventScroll: true }); } catch (_) {}
+    }
+  }
+
+  function bindHelp() {
+    if (!el.helpModal) return;
+    if (el.helpBtn) el.helpBtn.onclick = () => openHelp("help-start");
+    if (el.helpBtnSide) el.helpBtnSide.onclick = () => openHelp("help-start");
+    if (el.mtHelpBtn) el.mtHelpBtn.onclick = () => openHelp(`help-${S.mt.tab || "compress"}`);
+    if (el.stHelpBtn) el.stHelpBtn.onclick = () => openHelp("help-settings");
+    if (el.helpClose) el.helpClose.onclick = closeHelp;
+    if (el.helpDone) el.helpDone.onclick = closeHelp;
+    el.helpModal.addEventListener("click", (e) => {
+      if (e.target === el.helpModal) closeHelp();
+    });
+    el.helpNav.forEach((b) => {
+      b.onclick = () => scrollHelpPanel(b.dataset.helpNav, true);
+    });
+    document.addEventListener("click", (e) => {
+      const link = e.target && e.target.closest ? e.target.closest("[data-help]") : null;
+      if (link) openHelp(link.dataset.help);
+    });
+    let raf = null;
+    el.helpBody.addEventListener("scroll", () => {
+      if (!S.help.open || raf || Date.now() < S.help.autoUntil) return;
+      raf = requestAnimationFrame(() => {
+        raf = null;
+        const bodyTop = el.helpBody.getBoundingClientRect().top;
+        let cur = el.helpPanels[0] ? el.helpPanels[0].id : "help-start";
+        for (const p of el.helpPanels) {
+          if (p.getBoundingClientRect().top - bodyTop <= 48) cur = p.id;
+        }
+        if (cur !== S.help.active) helpSetActive(cur);
+      });
+    }, { passive: true });
+    helpSetActive("help-start");
+  }
+
   /* ----------------------------- 多画面回放 -------------------------- */
   /* 主播放区直接切分成多个摄像头画面（同一页面，不是弹窗/新窗口）：
    * - 底部主时间轴及底部播放、前后段、±10 秒、倍速统一控制所有画面；
@@ -5339,6 +5434,7 @@
   bindMaintenance();
   bindSettings();
   bindCameras();
+  bindHelp();
   bindMulti();
   initTimeline();
   boot();
@@ -5352,5 +5448,6 @@
     zoomIn, zoomOut, fitDay, setView, tlXToSec,
     openFolderPicker, fsGoto, applyFilter, pollScan, setEncoderMode, openMaintenance,
     openSettings, stLoadLogs, stResetConfig, stReloadAfterConfig,
+    openHelp, closeHelp,
   };
 })();

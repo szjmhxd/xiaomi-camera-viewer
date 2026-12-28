@@ -47,7 +47,7 @@ from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-VERSION = "2.1.4"
+VERSION = "2.2.1"
 
 
 def base_path() -> str:
@@ -5502,29 +5502,47 @@ class ExportManager:
 
     # -- 后台执行 ---------------------------------------------------------
     def _copy_concat(self, listfile: Path, tmp: Path) -> tuple[bool, str, int]:
-        cmd = [FFMPEG or "ffmpeg", "-hide_banner", "-v", "error", "-nostdin", "-y",
-               "-f", "concat", "-safe", "0", "-i", str(listfile),
-               "-map", "0:v:0", "-map", "0:a:0?", "-c", "copy",
-               "-movflags", "+faststart", str(tmp)]
-        try:
-            proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
-                                    creationflags=CREATE_NO_WINDOW)
+        base = [FFMPEG or "ffmpeg", "-hide_banner", "-v", "error", "-nostdin", "-y",
+                "-f", "concat", "-safe", "0", "-i", str(listfile),
+                "-map", "0:v:0", "-map", "0:a:0?"]
+        # 1) 完全无损：视频与音频全部 copy；
+        # 2) 小米等摄像头录像常带 pcm_alaw 音轨，mp4 容器不支持直接 copy 该音轨，
+        #    改为视频流无损 copy、音频单独转 AAC，避免整段视频回退重编码。
+        attempts = [
+            base + ["-c", "copy", "-movflags", "+faststart", str(tmp)],
+            base + ["-c:v", "copy", "-c:a", "aac", "-b:a", "96k",
+                    "-movflags", "+faststart", str(tmp)],
+        ]
+        last_err = ""
+        last_rc = 1
+        for idx, cmd in enumerate(attempts):
+            tmp.unlink(missing_ok=True)
             try:
-                _out, err = proc.communicate(timeout=1800)
-            except subprocess.TimeoutExpired:
-                proc.kill()
+                proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                                        creationflags=CREATE_NO_WINDOW)
                 try:
-                    proc.communicate(timeout=5)
-                except Exception:
-                    pass
-                return False, "无损合并超时", -1
-            text = (err or b"").decode("utf-8", "replace").replace("\r", "").strip()
-            ok = proc.returncode == 0 and tmp.is_file() and tmp.stat().st_size > 1024 and mp4_cache_valid(tmp)
-            if ok:
-                return True, text, 0
-            return False, text[-800:], int(proc.returncode)
-        except (OSError, subprocess.SubprocessError) as exc:
-            return False, f"{type(exc).__name__}: {exc}", -1
+                    _out, err = proc.communicate(timeout=1800)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    try:
+                        proc.communicate(timeout=5)
+                    except Exception:
+                        pass
+                    last_err, last_rc = "合并超时", -1
+                    continue
+                text = (err or b"").decode("utf-8", "replace").replace("\r", "").strip()
+                ok = proc.returncode == 0 and tmp.is_file() and tmp.stat().st_size > 1024 and mp4_cache_valid(tmp)
+                if ok:
+                    return True, text, 0
+                last_err, last_rc = text[-800:], int(proc.returncode)
+                if idx == 0:
+                    self.app.logs.warn(
+                        f"直接无损复制失败，尝试视频无损复制+音频转 AAC rc={last_rc} "
+                        f"stderr={last_err or '(空)'}")
+            except (OSError, subprocess.SubprocessError) as exc:
+                last_err, last_rc = f"{type(exc).__name__}: {exc}", -1
+        tmp.unlink(missing_ok=True)
+        return False, last_err, last_rc
 
     def _transcode_concat(self, rec_id: str, listfile: Path, tmp: Path,
                           expected_dur: float) -> tuple[bool, str]:
@@ -5615,7 +5633,7 @@ class ExportManager:
                             stream.close()
                     except Exception:
                         pass
-                tmp.unlink(missing_ok=True)
+        tmp.unlink(missing_ok=True)
         return False, last_err or "转码失败"
 
     def _run_job(self, rec_id: str) -> None:

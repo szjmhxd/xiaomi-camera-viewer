@@ -2,8 +2,11 @@
 
 运行：python -m unittest discover -s tests -v
 """
+import io
 import json
 import os
+import shutil
+import subprocess
 import sys
 import tempfile
 import threading
@@ -214,6 +217,72 @@ class ExportsTest(unittest.TestCase):
             self.assertIn("boom", err3["error"])
             self.assertFalse(self.em._file_path(err3).exists())
             self.assertIn("导出任务失败", "\n".join(self.app.logs.recent(300)))
+
+    # -- 真实音轨兼容与转码结果保留 -----------------------------------------
+    @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "需要 ffmpeg/ffprobe")
+    def test_copy_concat_remuxes_pcm_alaw_audio_to_aac(self):
+        """小米录像带 pcm_alaw 音轨：mp4 不能直接 copy，应保留视频无损并转 AAC。"""
+        srcs = []
+        for i in range(2):
+            src = self.base / f"alaw-{i}.mov"
+            subprocess.run([
+                server.FFMPEG or "ffmpeg", "-hide_banner", "-v", "error", "-y",
+                "-f", "lavfi", "-i", "testsrc=size=160x120:rate=10",
+                "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=8000",
+                "-t", "1", "-c:v", "libx264", "-pix_fmt", "yuv420p",
+                "-preset", "ultrafast", "-c:a", "pcm_alaw", "-f", "mov", str(src),
+            ], check=True)
+            srcs.append(src)
+        listfile = self.base / "concat-alaw.txt"
+        listfile.write_text("".join(f"file '{p.as_posix()}'\nduration 1\n" for p in srcs), encoding="utf-8")
+        tmp = self.base / "out-alaw.mp4"
+        ok, err, rc = self.em._copy_concat(listfile, tmp)
+        self.assertTrue(ok, f"rc={rc} err={err}")
+        self.assertTrue(tmp.is_file() and tmp.stat().st_size > 1024)
+        probe = subprocess.run([
+            server.FFPROBE or "ffprobe", "-v", "error", "-show_entries",
+            "stream=codec_name,codec_type", "-of", "csv=p=0", str(tmp),
+        ], capture_output=True, text=True, check=True)
+        codecs = {tuple(x.split(",")) for x in probe.stdout.strip().splitlines() if x}
+        self.assertIn(("h264", "video"), codecs)
+        self.assertIn(("aac", "audio"), codecs)
+        logs = "\n".join(self.app.logs.recent(100))
+        self.assertIn("视频无损复制+音频转 AAC", logs)
+
+    def test_transcode_concat_keeps_output_on_success(self):
+        """转码成功时不能把输出文件在 finally 里删掉（曾导致合并输出文件校验失败）。"""
+        tmp = self.base / "out-transcode.mp4"
+        listfile = self.base / "concat-trans.txt"
+        listfile.write_text("", encoding="utf-8")
+        seen = []
+
+        class FakeProc:
+            def __init__(self, cmd, **kwargs):
+                seen.append(cmd)
+                out = Path(cmd[-1])
+                out.write_bytes(b"t" * 4096)
+                self.stdout = iter(["out_time_us=1000000\n"])
+                self.stderr = io.StringIO("")
+                self.returncode = 0
+
+            def wait(self, timeout=None):
+                return 0
+
+            def poll(self):
+                return 0
+
+            def kill(self):
+                pass
+
+        with mock.patch.object(server, "FFMPEG", "ffmpeg"), \
+                mock.patch.object(self.em, "_event", lambda *a, **k: None), \
+                mock.patch.object(server.subprocess, "Popen", side_effect=FakeProc), \
+                mock.patch.object(server, "mp4_cache_valid", return_value=True):
+            ok, err = self.em._transcode_concat("rid", listfile, tmp, 2.0)
+        self.assertTrue(ok, err)
+        self.assertTrue(tmp.is_file(), "转码成功后临时输出文件不应被删除")
+        self.assertEqual(tmp.stat().st_size, 4096)
+        self.assertTrue(seen and "-c:a" in seen[0])
 
     # -- 保留天数、到期清理、删除、重启恢复 --------------------------------
     def test_keep_days_cleanup_delete_and_recovery(self):

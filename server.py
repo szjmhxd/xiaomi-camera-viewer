@@ -45,7 +45,7 @@ from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-VERSION = "2.1.2"
+VERSION = "2.1.3"
 
 
 def base_path() -> str:
@@ -1879,6 +1879,7 @@ class App:
             raise ValueError("不能把当前主录像目录重复添加为活动目录")
         existing = next((e for e in self.linked_roots if _norm_real(e["path"]) == key), None)
         cam = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", str(camera or "")).strip(" .")[:80]
+        prev_roots = [dict(e) for e in self.linked_roots]
         if existing is not None:
             existing["camera"] = cam
             existing["path"] = str(target)
@@ -1886,9 +1887,18 @@ class App:
                 existing["archive"] = True
         else:
             self.linked_roots.append({"path": str(target), "camera": cam, "archive": bool(archive)})
-        self._save_root_cfg()
+        try:
+            self._save_root_cfg()
+            self.set_root(self.root, wait=wait)
+        except BaseException:
+            # 扫描进行中导致 set_root 失败时，回滚刚写入的关联，避免留下“空归档目录”残留
+            self.linked_roots = prev_roots
+            try:
+                self._save_root_cfg()
+            except Exception:
+                pass
+            raise
         self.logs.info(f"添加活动目录: {target} camera={cam or '自动'} archive={bool(archive)}")
-        self.set_root(self.root, wait=wait)
         return self.status()
 
     def unlink_root(self, path, wait: bool = False) -> dict:
@@ -2438,7 +2448,14 @@ def _write_sources_meta(dirpath: Path, entries: list[dict], remove: list[str] | 
                 data = [x for x in raw if isinstance(x, dict) and x.get("name")]
         except (OSError, ValueError):
             data = []
-    by_name = {str(x.get("name")): dict(x) for x in data}
+    by_name = {str(x.get("name")): dict(x) for x in data if x.get("name")}
+    # 自愈：目标目录里已不存在的文件不再保留登记，避免失败回滚后留下空壳清单
+    for old_name in list(by_name):
+        try:
+            if not (Path(dirpath) / old_name).is_file():
+                by_name.pop(old_name, None)
+        except OSError:
+            pass
     for name in (remove or []):
         by_name.pop(name, None)
     for ent in entries:
@@ -4194,32 +4211,60 @@ class Maintenance:
     def _run_ffmpeg_merge(self, cmd: list[str], tmp: Path) -> bool:
         """执行合并用的 ffmpeg 命令；可被取消。返回是否成功产出文件。"""
         tmp.unlink(missing_ok=True)
+        err_path = tmp.parent / f".{tmp.name}.ffmpeg-err"
+        self._last_ffmpeg_error = ""
         try:
-            proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                                    creationflags=CREATE_NO_WINDOW)
+            err_file = open(err_path, "wb")
         except OSError:
-            return False
-        cancelled = False
-        while proc.poll() is None:
-            if self.cancel_event.is_set():
-                cancelled = True
-                try:
-                    proc.kill()
-                except Exception:
-                    pass
-                break
-            time.sleep(0.2)
+            err_file = None
         try:
-            proc.wait(timeout=5)
-        except Exception:
-            pass
-        if cancelled:
-            tmp.unlink(missing_ok=True)
-            raise _MaintCancelled()
-        if proc.returncode != 0:
-            tmp.unlink(missing_ok=True)
-            return False
-        return tmp.is_file() and mp4_cache_valid(tmp)
+            try:
+                proc = subprocess.Popen(
+                    cmd, stdout=subprocess.DEVNULL,
+                    stderr=err_file if err_file is not None else subprocess.DEVNULL,
+                    creationflags=CREATE_NO_WINDOW)
+            except OSError as exc:
+                self._last_ffmpeg_error = f"无法启动 ffmpeg：{exc}"
+                return False
+            cancelled = False
+            while proc.poll() is None:
+                if self.cancel_event.is_set():
+                    cancelled = True
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+                    break
+                time.sleep(0.2)
+            try:
+                proc.wait(timeout=5)
+            except Exception:
+                pass
+            if err_file is not None:
+                try:
+                    err_file.close()
+                except OSError:
+                    pass
+                err_file = None
+                try:
+                    raw_err = err_path.read_text("utf-8", errors="replace").strip()
+                except OSError:
+                    raw_err = ""
+                self._last_ffmpeg_error = " ".join(raw_err.split())[-600:]
+            if cancelled:
+                tmp.unlink(missing_ok=True)
+                raise _MaintCancelled()
+            if proc.returncode != 0:
+                tmp.unlink(missing_ok=True)
+                return False
+            return tmp.is_file() and mp4_cache_valid(tmp)
+        finally:
+            if err_file is not None:
+                try:
+                    err_file.close()
+                except OSError:
+                    pass
+            err_path.unlink(missing_ok=True)
 
     def _run_migrate(self, plan: dict, job: dict):
         root = Path(plan["root"])
@@ -4258,7 +4303,6 @@ class Maintenance:
         ops = manifest["ops"]
         moved: list[dict] = []
         backups: list[tuple[Path, Path, dict]] = []
-        backup_root = root / WORK_DIR / f"migrate-{run_id}"
         status = "done"
         try:
             _atomic_json(manifest_path, manifest)
@@ -4341,6 +4385,71 @@ class Maintenance:
                     list_path.write_text("".join(lines), "utf-8")
                 except OSError as exc:
                     raise RuntimeError(f"写入合并清单失败：{exc}")
+                # 校验合并结果时长，避免 ffmpeg 只写出第一个片段却被当成完整合并结果。
+                # 只有结果明显短于预览时长时才逐个 probe 源片段，正常合并无需额外开销。
+                expected_dur = None
+
+                def expected_total() -> float:
+                    nonlocal expected_dur
+                    if expected_dur is not None:
+                        return expected_dur
+                    total = 0.0
+                    probed = 0
+                    for s in srcs:
+                        try:
+                            d = self.app.encoder.probe_duration(str(s))
+                        except Exception:
+                            d = None
+                        if d and d > 0.5:
+                            total += float(d)
+                            probed += 1
+                    expected_dur = total if probed == len(srcs) else 0.0
+                    return expected_dur
+
+                def merge_ok(path: Path) -> tuple[bool, float]:
+                    if not path.is_file() or not mp4_cache_valid(path):
+                        return False, 0.0
+                    try:
+                        dur = float(self.app.encoder.probe_duration(str(path)) or 0.0)
+                    except Exception:
+                        dur = 0.0
+                    if dur <= 0.2:
+                        return False, dur
+                    planned = float(group.get("dur") or 0.0)
+                    if planned > 1.0 and dur >= planned * 0.75:
+                        return True, dur
+                    exp = expected_total()
+                    if exp > 0 and dur < exp * 0.75:
+                        return False, dur
+                    return True, dur
+
+                def reenc_cmd(mode: str) -> list[str]:
+                    cmd = [FFMPEG, "-hide_banner", "-v", "error", "-nostdin", "-y"]
+                    if mode == "vaapi":
+                        cmd += ["-vaapi_device", self.app.encoder.device]
+                    cmd += ["-f", "concat", "-safe", "0", "-i", str(list_path),
+                            "-map", "0:v:0", "-map", "0:a:0?"]
+                    if mode == "qsv":
+                        cmd += ["-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2,format=nv12",
+                                "-c:v", "h264_qsv", "-preset", "veryfast", "-global_quality", "20"]
+                    elif mode == "vaapi":
+                        cmd += ["-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2,format=nv12,hwupload",
+                                "-c:v", "h264_vaapi", "-qp", "20"]
+                    elif mode == "nvenc":
+                        cmd += ["-c:v", "h264_nvenc", "-preset", "p4", "-cq", "20",
+                                "-b:v", "0", "-pix_fmt", "yuv420p"]
+                    else:
+                        cmd += ["-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2",
+                                "-c:v", "libx264", "-preset", "veryfast", "-crf", "20",
+                                "-pix_fmt", "yuv420p"]
+                    cmd += ["-c:a", "aac", "-b:a", "64k", "-ac", "1", "-ar", "16000",
+                            "-movflags", "+faststart", "-f", "mp4", str(tmp)]
+                    return cmd
+
+                ok = False
+                probe_dur = 0.0
+                last_dur = 0.0
+                last_err = ""
                 try:
                     copy_cmd = [
                         FFMPEG, "-hide_banner", "-v", "error", "-nostdin", "-y",
@@ -4349,27 +4458,43 @@ class Maintenance:
                         "-c", "copy", "-movflags", "+faststart", "-f", "mp4", str(tmp),
                     ]
                     ok = self._run_ffmpeg_merge(copy_cmd, tmp)
+                    if ok:
+                        ok, probe_dur = merge_ok(tmp)
                     if not ok:
-                        reenc_cmd = [
-                            FFMPEG, "-hide_banner", "-v", "error", "-nostdin", "-y",
-                            "-f", "concat", "-safe", "0", "-i", str(list_path),
-                            "-map", "0:v:0", "-map", "0:a:0?",
-                            "-c:v", "libx264", "-preset", "veryfast", "-crf", "20",
-                            "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "64k",
-                            "-ac", "1", "-ar", "16000", "-movflags", "+faststart",
-                            "-f", "mp4", str(tmp),
-                        ]
-                        ok = self._run_ffmpeg_merge(reenc_cmd, tmp)
+                        last_dur = max(last_dur, probe_dur)
+                        last_err = getattr(self, "_last_ffmpeg_error", "") or last_err
+                        tmp.unlink(missing_ok=True)
+                        modes: list[str] = []
+                        active = getattr(self.app.encoder, "active", "cpu")
+                        if active in ("qsv", "vaapi", "nvenc"):
+                            modes.append(active)
+                        modes.append("cpu")
+                        for m in ("qsv", "vaapi", "nvenc"):
+                            if m not in modes and self.app.encoder.availability.get(m, (False, ""))[0]:
+                                modes.append(m)
+                        for mode in modes:
+                            if self.cancel_event.is_set():
+                                raise _MaintCancelled()
+                            ok = self._run_ffmpeg_merge(reenc_cmd(mode), tmp)
+                            if ok:
+                                ok, probe_dur = merge_ok(tmp)
+                            if ok:
+                                break
+                            if probe_dur > 0:
+                                last_dur = max(last_dur, probe_dur)
+                            last_err = getattr(self, "_last_ffmpeg_error", "") or last_err
+                            tmp.unlink(missing_ok=True)
                 finally:
                     list_path.unlink(missing_ok=True)
-                if not ok or not tmp.is_file() or not mp4_cache_valid(tmp):
+                if not ok:
                     tmp.unlink(missing_ok=True)
-                    raise RuntimeError(f"按小时合并失败：{group['dest_rel']}")
-                probe_dur = 0.0
-                try:
-                    probe_dur = float(self.app.encoder.probe_duration(str(tmp)) or 0.0)
-                except Exception:
-                    probe_dur = 0.0
+                    exp_total = expected_dur or 0.0
+                    if exp_total > 0 and last_dur > 0.2:
+                        raise RuntimeError(
+                            f"按小时合并结果时长异常：{group['dest_rel']}（实际约 {round(last_dur, 1)} 秒，"
+                            f"源片段合计约 {round(exp_total, 1)} 秒）")
+                    detail = f"：{last_err[:200]}" if last_err else ""
+                    raise RuntimeError(f"按小时合并失败：{group['dest_rel']}{detail}")
                 if probe_dur <= 0.2:
                     tmp.unlink(missing_ok=True)
                     raise RuntimeError(f"合并结果时长校验失败：{group['dest_rel']}")
@@ -4395,8 +4520,8 @@ class Maintenance:
                 group_backups: list[tuple[Path, Path, dict]] = []
                 try:
                     for bi, (it, src) in enumerate(zip(group["sources"], srcs)):
-                        bp = backup_root / f"{gi}-{bi}-{src.name}"
-                        bp.parent.mkdir(parents=True, exist_ok=True)
+                        # 隐藏备份文件放在源文件同目录，保证 os.replace 不会跨分区失败
+                        bp = src.parent / f".{src.name}.cam-viewer-migrate-{run_id}"
                         os.replace(src, bp)
                         group_backups.append((src, bp, it))
                 except BaseException:
@@ -4426,12 +4551,11 @@ class Maintenance:
                 moved.append(op)
                 _atomic_json(manifest_path, manifest)
                 self._job_update(done=base_units + 1, bytes_done=base_done + group["size"])
-            if backup_root.exists():
-                shutil.rmtree(backup_root, ignore_errors=True)
-            try:
-                (root / WORK_DIR).rmdir()
-            except OSError:
-                pass
+            for _orig, bp, _it in backups:
+                try:
+                    bp.unlink(missing_ok=True)
+                except OSError:
+                    pass
             for sr in source_roots:
                 self._prune_empty_dirs(Path(sr))
             # 不切换当前主目录：摄像头继续往原目录写，新目录作为归档目录关联进来，
@@ -4486,8 +4610,7 @@ class Maintenance:
                     rb_errors.append(f"{orig}: {e}")
             if plain_ops:
                 rb_errors += self._rollback_ops(plain_ops, source_roots)
-            if backup_root.exists():
-                shutil.rmtree(backup_root, ignore_errors=True)
+            self._prune_empty_dirs(dest)
             manifest["status"] = "rolled_back" if not rb_errors else "rollback_failed"
             manifest["error"] = "" if cancelled else (str(exc) or type(exc).__name__)
             if rb_errors:
@@ -4522,6 +4645,7 @@ class Maintenance:
                 _copy_verified(src, tmp)
                 os.replace(tmp, dst)
                 src.unlink()
+                _write_sources_meta(src.parent, [], remove=[src.name])
             except Exception as exc:
                 errors.append(f"{op.get('rel', '?')}: {exc}")
         if self.app.root:

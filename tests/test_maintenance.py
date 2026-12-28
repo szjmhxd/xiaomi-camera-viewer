@@ -167,7 +167,93 @@ class MaintenanceTest(unittest.TestCase):
         self.assertTrue(self.old2.exists())
         self.assertTrue(self.recent.exists())
         self.assertEqual(list(self.dest.rglob("*.mp4")), [])
+        self.assertEqual(list(self.dest.rglob("sources.json")), [])
         self.assertEqual(self.mt.api_state()["migrations"][0]["status"], "rolled_back")
+
+    def test_hourly_merge_failure_rolls_back_and_cleans_sources_json(self):
+        self.recent.unlink()
+        # 客厅：第一组单片段、上午 0 点；第二组同小时两个片段，模拟合并失败。
+        live = self.root / "客厅"
+        extra1 = live / "2M0S_1700003600.mp4"
+        extra2 = live / "2M0S_1700003660.mp4"
+        extra1.write_bytes(b"d" * 2048)
+        extra2.write_bytes(b"e" * 2048)
+        os.utime(extra1, (1700003600, 1700003600))
+        os.utime(extra2, (1700003660, 1700003660))
+        self.app.set_root(self.root, wait=True)
+        self.mt.update_config({"migrate": {
+            "dest": str(self.dest), "merge": "hourly",
+            "dir_template": "{camera}/{date_us}", "name_template": "{date_us}_{time}",
+        }}, camera="客厅")
+        with mock.patch.object(server, "FFMPEG", "ffmpeg"):
+            plan = self.mt.preview("migrate", camera="客厅")
+            self.assertEqual(plan["summary"]["outputs"], 2)
+            with mock.patch.object(self.mt, "_run_ffmpeg_merge", return_value=False):
+                self.mt.start_run("migrate", plan["id"])
+                self.wait_idle()
+        self.assertEqual(self.mt.history[0]["status"], "failed")
+        self.assertIn("按小时合并失败", self.mt.history[0]["error"])
+        # 单片段分支写入的 sources.json 也必须随回滚删除，目标目录不留空壳清单
+        self.assertEqual(list(self.dest.rglob("*.mp4")), [])
+        self.assertEqual(list(self.dest.rglob("sources.json")), [])
+        self.assertEqual(self.old1.read_bytes(), b"a" * 4096)
+        self.assertEqual(extra1.read_bytes(), b"d" * 2048)
+        self.assertEqual(extra2.read_bytes(), b"e" * 2048)
+        self.assertEqual(self.mt.api_state()["migrations"][0]["status"], "rolled_back")
+
+    def test_hourly_merge_rejects_truncated_concat_and_reencodes(self):
+        if not server.FFMPEG:
+            self.skipTest("需要 ffmpeg")
+        self.recent.unlink()
+        live = self.root / "客厅"
+        c1 = live / "2M0S_1700003600.mp4"
+        c2 = live / "2M0S_1700003660.mp4"
+        for c in (c1, c2):
+            subprocess.run([
+                server.FFMPEG, "-hide_banner", "-v", "error", "-y",
+                "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=15:duration=1.2",
+                "-c:v", "libx264", "-preset", "ultrafast", "-b:v", "2M",
+                "-pix_fmt", "yuv420p", str(c),
+            ], check=True)
+        os.utime(c1, (1700003600, 1700003600))
+        os.utime(c2, (1700003660, 1700003660))
+        self.old1.unlink()
+        self.app.set_root(self.root, wait=True)
+        self.mt.update_config({"migrate": {
+            "dest": str(self.dest), "merge": "hourly",
+            "dir_template": "{camera}/{date_us}", "name_template": "{date_us}_{time}",
+        }}, camera="客厅")
+        plan = self.mt.preview("migrate", camera="客厅")
+        real = self.mt._run_ffmpeg_merge
+        calls = []
+
+        def fake_merge(cmd, tmp):
+            calls.append(cmd)
+            if len(calls) == 1:
+                # 模拟 -c copy 只写出了第一个片段（时长不足）却返回成功
+                tmp.write_bytes(c1.read_bytes())
+                return True
+            return real(cmd, tmp)
+
+        with mock.patch.object(self.mt, "_run_ffmpeg_merge", side_effect=fake_merge):
+            self.mt.start_run("migrate", plan["id"])
+            self.wait_idle()
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(self.mt.history[0]["status"], "done", self.mt.history[0].get("error"))
+        outs = list(self.dest.rglob("*.mp4"))
+        self.assertEqual(len(outs), 1)
+        self.assertGreater(self.app.encoder.probe_duration(str(outs[0])) or 0, 2.0)
+        self.assertFalse(c1.exists())
+        self.assertFalse(c2.exists())
+
+    def test_link_root_restores_linked_roots_when_rescan_raises(self):
+        before = [dict(e) for e in self.app.linked_roots]
+        with mock.patch.object(self.app, "set_root", side_effect=RuntimeError("正在扫描上一个目录，请稍候")):
+            with self.assertRaises(RuntimeError):
+                self.app.link_root(self.dest, camera="客厅", archive=True)
+        self.assertEqual(self.app.linked_roots, before)
+        saved = server.load_config(self.cache)
+        self.assertEqual(saved.get("linked_roots", []), before)
 
     def test_migration_conflict_blocks_execution(self):
         self.mt.update_config({"migrate": {"dest": str(self.dest)}})
@@ -243,6 +329,7 @@ class MaintenanceTest(unittest.TestCase):
         self.assertEqual(self.old2.read_bytes(), b"b" * 5000)
         self.assertTrue(self.recent.exists())
         self.assertEqual(list(self.dest.rglob("*.mp4")), [])
+        self.assertEqual(list(self.dest.rglob("sources.json")), [])
         self.assertEqual(self.mt.api_state()["migrations"][0]["status"], "rolled_back")
         self.assertEqual(self.app.index.stats()["files"], 3)
 
